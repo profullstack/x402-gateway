@@ -300,6 +300,8 @@ export interface Gateway {
 }
 
 export function createGateway(options: GatewayOptions): Gateway;
+/** Whether a request carries an x402 payment proof (PAYMENT-SIGNATURE or X-PAYMENT). */
+export function hasProof(request: Request): boolean;
 export function wantsHtml(accept?: string | null): boolean;
 /** Whether a request asks the way a browser loading a page does: Accept text/html, a page Sec-Fetch-Dest, or a Next.js RSC navigation. Stale browser strings asking this way are never charged for their age. */
 export function asksLikeABrowser(request: Request): boolean;

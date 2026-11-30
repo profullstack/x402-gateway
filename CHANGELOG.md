@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.19.0 (2026-11-30)
+
+- **A payment is settled wherever it arrives.** A request carrying `PAYMENT-SIGNATURE` or `X-PAYMENT` now goes straight to the sale, ahead of the exempt, open-path, welcome and allowance rules. Before this, a proof was only read on the branches that end in a 402 from the gateway itself, so a buyer offered a 402 by anything else (a site's own throttle quoting `offer()`, which rssamplifier does, or the mass-scrape gate) signed it, retried the same URL and fell through as an ordinary caller: never settled, no pass, 402 again. Two exceptions: `appPaths` stay the site's own business, and a caller that already presents a live pass is honoured and never charged again, so a client that keeps attaching its proof after paying cannot pay twice.
+- `hasProof(request)` is exported.
+
 ## 0.18.5 (2026-11-25)
 
 - **A mass-scrape surge no longer refuses people.** A browser that passed the challenge today reads during a surge and is not counted toward it; one that has not gets the challenge page (about a second, once a day per address) instead of the paywall. JSON clients still get the x402 offer, an address past `perAddress` still pays, and without a secret a surge sells to everyone as before. Uses the site's own `challenge` settings when it has them, else a script with 16 bits of proof of work. Seen on saasrow 2026-11-25: every visitor, in every browser, was asked to pay while the site was busy.

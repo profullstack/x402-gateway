@@ -1074,6 +1074,24 @@ export function createGateway(options = {}) {
       const answer = await checkoutRoute(request, path);
       if (answer) return answer;
     }
+    /*
+     * A payment is settled wherever it arrives. Before 0.19 a proof was only
+     * read on the branches that end in sell(), so a buyer who was offered a
+     * 402 by something else -- a site's own throttle quoting offer(), the
+     * mass-scrape gate, an open path -- signed it, retried the same URL, and
+     * fell through as an ordinary caller: the proof was never settled, no pass
+     * was minted, and the site answered 402 again. Someone trying to pay is
+     * the best signal there is, so the proof wins over every rule below.
+     *
+     * Two exceptions. An app path is the site's own business (CoinPay's
+     * checkout carries these headers for a different purpose). And a caller
+     * already holding a live pass is never charged again for the same day:
+     * the pass is honoured and the proof is ignored, so a client that keeps
+     * attaching its proof after paying cannot pay twice.
+     */
+    if (hasProof(request) && !(o.appPaths && isAppPath(path, o.appPaths)) && !(await honours(passFrom(request)))) {
+      return sell(request);
+    }
     // The challenge stylesheet answers everyone: fetching it is the test.
     if (o.challenge?.cssPath && secret && path.startsWith(o.challenge.cssPath)) {
       return stylesheetResponse(request, { secret, cookie: o.challenge.cookie, ip: clientIp(request), cssPath: o.challenge.cssPath });
@@ -1300,6 +1318,10 @@ export const isPageLoad = (request) => {
   if (dest) return dest === 'document';
   return wantsHtml(request.headers.get('accept'));
 };
+
+/** Whether a request carries an x402 payment proof, in either header a payer sends. */
+export const hasProof = (request) =>
+  Boolean((request.headers.get('payment-signature') ?? '').trim() || (request.headers.get('x-payment') ?? '').trim());
 
 export const wantsHtml = (accept = '') => String(accept ?? '').toLowerCase().includes('text/html');
 
