@@ -202,6 +202,7 @@ const APP_API_SEGMENTS = new Set(['auth', 'oauth', 'callback', 'login', 'logout'
  * @param {(request: Request) => boolean|null|Promise<boolean|null>} [options.authenticate]  verify the site's own credential (API key, session bearer): true is never charged, false is answered 401, null (no credential) carries on; must VERIFY, not test for a header
  * @param {number|{requests: number, windowSeconds?: number, paths?: string[], identify?: (request: Request) => string|null, store?: object}|false} [options.suspectAllowance]  requests charged only for a spoofed, stale or headless browser string read this many pages per address first (default 20 an hour); with `paths`, only on those paths or prefixes (a trailing / is a prefix, but '/' alone is the homepage); false charges them on the first request
  * @param {{paths: string[], requests?: number, windowSeconds?: number, holdSeconds?: number, perAddress?: {requests: number, windowSeconds?: number}|false, report?: {url?: string, token?: string, site?: string, bucket?: string, everySeconds?: number}, onChange?: (state: object) => void}|false} [options.massScrape]  when anonymous reads of these paths, summed over every address, pass `requests` per `windowSeconds` (default 60 a minute), every read there without a pass is answered 402 with the x402 offer until the rate has stayed under for `holdSeconds` (default 1800); with `perAddress` (default 60 an hour) one address reading past it pays too. Passes, Power Keys, `exempt`, `authenticate` and welcome crawlers are untouched. With `report`, the refused requests are posted to CrawlProof as bot hits (bucket `bot:swarm`) once a minute. On by default (`false` turns it off); with no `paths` it counts every page load but the homepage. `report` defaults to the siteUrl hostname with no token; `report: false` stops it
+ * @param {boolean} [options.forgedReferrer=true]  answer 402 to a page load with `Sec-Fetch-Site: none` and a Referer naming this site (browsers never send both); passes, Power Keys, `exempt`, `authenticate`, app paths, open paths and welcome crawlers are untouched. Counted to CrawlProof as `bot:forged_referer` when massScrape reports
  * @param {string[]|false} [options.appPaths]       extra sign-in, account and payment paths never charged, added to APP_PATHS; `false` charges them like any page
  * @param {string} [options.secret]                pass signing secret; defaults to the CoinPay key
  * @param {Record<string,string>|false} [options.powerKeys]  kid -> public key of the Power Keys honoured as a pass; defaults to Profullstack's, `false` switches it off
@@ -230,6 +231,9 @@ export function createGateway(options = {}) {
 
   const mass = o.massScrape ? massCounter(o.massScrape) : null;
   const massReport = mass && o.massScrape.report ? botHitReporter(o.massScrape.report, o.fetch) : null;
+  // Forged-referrer refusals go to the same CrawlProof endpoint, in their own bucket.
+  const forgedReport =
+    o.forgedReferrer && o.massScrape?.report ? botHitReporter({ ...o.massScrape.report, bucket: 'bot:forged_referer' }, o.fetch) : null;
 
   const money = (cents) => `${(cents / 100).toFixed(2)} ${o.currency}`;
   const price = money(o.priceCents);
@@ -1147,6 +1151,34 @@ export function createGateway(options = {}) {
     }
 
     if (isOpen(path)) return null;
+
+    /*
+     * A forged referrer (0.20). `Sec-Fetch-Site: none` is what a browser
+     * sends for a navigation nobody on a page started: a typed address, a
+     * bookmark, a new window. Browsers send no Referer on one. A residential
+     * swarm of real Chrome (r4ck.dev and nichedb.dev 2026-11-30, a fresh
+     * profile and a new address every request or two, no cookies) sends both,
+     * the Referer naming this very site: about one request in five. Nothing
+     * else about it can be told from a person, so this is the tell.
+     *
+     * It sits here, after `exempt`, the app paths, the pass, `authenticate`
+     * and the open paths, so a caller holding anything this site recognises
+     * is never judged by it. After `exempt` is safe even where a site's
+     * `exempt` only tests that a cookie is present: the swarm sends no
+     * cookies, and a signed-in person whose browser ever sent this
+     * combination keeps reading. Welcome crawlers are skipped explicitly
+     * (they send no fetch metadata anyway). `forgedReferrer: false` turns it off.
+     */
+    if (
+      o.forgedReferrer &&
+      (request.method === 'GET' || request.method === 'HEAD') &&
+      forgedReferrer(request, o.siteUrl) &&
+      !isWelcome(request)
+    ) {
+      forgedReport?.count(path);
+      return sell(request);
+    }
+
     if (declaredPaid(request)) {
       if (o.botQuota && meters(o.botQuota, path)) {
         const identity = o.botQuota.identify ? o.botQuota.identify(request) : clientIp(request);
@@ -1253,7 +1285,8 @@ export function createGateway(options = {}) {
     /** The mass-scrape gate's counter: on, the current rate, since/until. Null when off. */
     massScrapeState: () => (mass ? { ...mass.state(), reported: massReport?.sent() ?? null } : null),
     /** Post any counted bot hits now (tests, shutdown). */
-    flushBotHits: () => massReport?.flush() ?? Promise.resolve(null),
+    flushBotHits: () =>
+      Promise.all([massReport?.flush() ?? null, forgedReport?.flush() ?? null]).then(([a, b]) => (a === null && b === null ? null : Boolean(a ?? true) && Boolean(b ?? true))),
     /**
      * Whether a request is a charged crawler by this gateway's rules (the
      * lists, a spoofed or a stale browser string), and whether it is a welcome
@@ -1317,6 +1350,34 @@ export const isPageLoad = (request) => {
   const dest = request.headers.get('sec-fetch-dest');
   if (dest) return dest === 'document';
   return wantsHtml(request.headers.get('accept'));
+};
+
+/**
+ * A navigation nobody started from a page (`Sec-Fetch-Site: none`) that still
+ * names this site as its referrer. Browsers never send a Referer on such a
+ * navigation, so the header was written by hand. The site is `siteUrl`'s
+ * origin, or the request's own Host.
+ */
+export const forgedReferrer = (request, siteUrl) => {
+  if ((request.headers.get('sec-fetch-site') ?? '').trim().toLowerCase() !== 'none') return false;
+  const referer = (request.headers.get('referer') ?? '').trim();
+  if (!referer) return false;
+  let ref;
+  try {
+    ref = new URL(referer);
+  } catch {
+    return false;
+  }
+  try {
+    if (siteUrl && ref.origin === new URL(siteUrl).origin) return true;
+  } catch {}
+  let host = (request.headers.get('host') ?? '').trim().toLowerCase();
+  if (!host) {
+    try {
+      host = new URL(request.url).host.toLowerCase();
+    } catch {}
+  }
+  return Boolean(host) && ref.host.toLowerCase() === host;
 };
 
 /** Whether a request carries an x402 payment proof, in either header a payer sends. */
@@ -1449,6 +1510,7 @@ function normalise(options) {
           }
         : null,
     massScrape: normaliseMass(options.massScrape, siteUrl),
+    forgedReferrer: options.forgedReferrer !== false,
     welcome: options.welcome === false ? null : (options.welcome ?? WELCOME_CRAWLERS),
     verifiedRetrieval: options.verifiedRetrieval === false ? null : (options.verifiedRetrieval ?? VERIFIED_RETRIEVAL),
     retrieval: options.retrieval ?? RETRIEVAL_AGENTS,

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.20.0 (2026-11-30)
+
+- **A forged referrer is sold, not served.** A page load with `Sec-Fetch-Site: none` (a typed address, a bookmark, a new window) that still carries a `Referer` naming this site (`siteUrl`'s origin, or the request's own Host) is answered with the 402 offer. Browsers never send a Referer on such a navigation; a residential swarm of real Chrome on r4ck.dev and nichedb.dev (2026-11-30, fresh profile and new address every request or two, no cookies) does, on about one request in five. Passes, Power Keys, `exempt`, `authenticate`, app paths, open paths and welcome crawlers are never judged by it, and only GET and HEAD are. On by default; `forgedReferrer: false` turns it off. When `massScrape` reports to CrawlProof, these refusals are posted too, in the bucket `bot:forged_referer`.
+- `forgedReferrer(request, siteUrl)` is exported.
+
 ## 0.19.0 (2026-11-30)
 
 - **A payment is settled wherever it arrives.** A request carrying `PAYMENT-SIGNATURE` or `X-PAYMENT` now goes straight to the sale, ahead of the exempt, open-path, welcome and allowance rules. Before this, a proof was only read on the branches that end in a 402 from the gateway itself, so a buyer offered a 402 by anything else (a site's own throttle quoting `offer()`, which rssamplifier does, or the mass-scrape gate) signed it, retried the same URL and fell through as an ordinary caller: never settled, no pass, 402 again. Two exceptions: `appPaths` stay the site's own business, and a caller that already presents a live pass is honoured and never charged again, so a client that keeps attaching its proof after paying cannot pay twice.
