@@ -90,6 +90,7 @@ export const GET = robotsRoute(gateway, { disallow: ['/login', '/api/'] });
 | `header` | `x-crawl-pass` | where the pass goes; `Authorization: Bearer` works too |
 | `path` | `/crawl` | the sales page |
 | `openPaths` | `[]` | extra paths a refused crawler may read (`robots.txt`, every sitemap (`/sitemap*.xml`, `/sitemaps/`), the sales page, `security.txt` and `.well-known/` always are) |
+| `verifyBadge` | `true` | answer `GET /.well-known/x402-verify` with the accepted methods, payee and price (see below); `false` leaves the path to the site |
 | `isPaidAgent` | training + scraper + headless lists | `(userAgent) => boolean` |
 | `botQuota` | off | opt-in (e.g. `100`) free development requests per minute for declared paid crawlers; accepts the same store and identity options as `freeQuota`, or `false` to disable |
 | `scrapers` | `SCRAPER_AGENTS` | SEO resellers (AhrefsBot, SemrushBot, MJ12bot, DataForSeoBot, ...): charged and refused in robots.txt |
@@ -252,6 +253,26 @@ A pass is `cp_<payload>.<hmac>`: its own expiry and the payment's nonce, signed 
 ## The x402 v2 headers
 
 Every 402 that carries an offer also carries it in `PAYMENT-REQUIRED`: the spec's `PaymentRequired` object, base64 JSON, with the resource at the top level. A proof is read from `PAYMENT-SIGNATURE` first and `X-PAYMENT` second, in either CoinPay's shape (`scheme` and `network` at the top) or the spec's (`accepted: { scheme, network, ... }`). A sale answers with `PAYMENT-RESPONSE` (`{ success, transaction, network, payer }`) beside the JSON receipt. Nothing old was removed: the body offer, `X-PAYMENT` and the receipt are unchanged.
+
+## Being found: `/.well-known/x402-verify`
+
+A directory or a buyer agent should not have to provoke a 402 to learn what a site sells. While the gateway is selling (a CoinPay key and a `payTo`), it answers `GET /.well-known/x402-verify` for every caller:
+
+```json
+{
+  "spec": "x402-verify-badge/v1",
+  "version": 2,
+  "methods": [{ "key": "usdc_base", "network": "eip155:8453", "asset": "0x8335…2913", "label": "USDC on Base" }],
+  "settleFlow": "verify-then-settle",
+  "settleProvider": "CoinPay",
+  "payee": "0x…",
+  "resource": "https://example.com/crawl",
+  "price": { "amount": "1.00", "currency": "USD", "minutes": 1440 },
+  "generatedAt": "2026-12-17T00:00:00.000Z"
+}
+```
+
+Nothing in it is new: the payee, the methods and the price are what every 402 offer already says. It is CORS-open and cached for five minutes. XNO is listed only when `nano` is set. A gateway that is not selling does not answer the path, `verifyBadge: false` turns it off, and `gateway.verificationBadge()` returns the same object for a site that serves it from a route of its own.
 
 ## Who paid, and where
 

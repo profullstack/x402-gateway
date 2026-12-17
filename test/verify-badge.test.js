@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { buildVerificationBadge, verificationBadgeHandler } from '../src/verify-badge.js';
+import { buildVerificationBadge, verificationBadgeHandler, VERIFY_PATH } from '../src/verify-badge.js';
+import { createGateway } from '../src/index.js';
 
 describe('buildVerificationBadge', () => {
   it('returns a badge with the correct spec version', () => {
@@ -69,5 +70,58 @@ describe('verificationBadgeHandler', () => {
     const body = await res.json();
     assert.equal(body.spec, 'x402-verify-badge/v1');
     assert.equal(body.version, 2);
+  });
+});
+
+describe('the gateway answers /.well-known/x402-verify', () => {
+  const KEY = 'cp_live_0123456789abcdef0123456789abcdef';
+  const PAY_TO = '0xCC3b072391AE7A8d10cF00DdC5F61DB2cA5541E5';
+  const GPTBOT = 'Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.com/gptbot)';
+  const at = (path, init = {}) => new Request(`https://example.com${path}`, init);
+  const selling = (extra = {}) => createGateway({ siteUrl: 'https://example.com', coinpay: { apiKey: KEY }, payTo: PAY_TO, ...extra });
+
+  it('serves the badge from its own config, to a crawler it would otherwise charge', async () => {
+    const res = await selling().handle(at(VERIFY_PATH, { headers: { 'user-agent': GPTBOT } }));
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('access-control-allow-origin'), '*');
+    const body = await res.json();
+    assert.equal(body.spec, 'x402-verify-badge/v1');
+    assert.equal(body.version, 2);
+    assert.equal(body.payee, PAY_TO);
+    assert.equal(body.resource, 'https://example.com/crawl');
+    assert.deepEqual(body.price, { amount: '1.00', currency: 'USD', minutes: 1440 });
+    assert.deepEqual(body.methods.map((m) => m.key), ['usdc_base', 'usdc_polygon', 'usdc_eth']);
+  });
+
+  it('lists the same networks the 402 offer does, XNO only with a Nano payee', async () => {
+    const nano = { payTo: 'nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3', rate: 1 };
+    const gateway = selling({ nano });
+    const body = await (await gateway.handle(at(VERIFY_PATH))).json();
+    assert.deepEqual(body.methods.map((m) => m.network), gateway.offer().accepts.map((a) => a.network));
+    assert.equal(body.methods.at(-1).network, 'nano');
+    assert.deepEqual(
+      selling().verificationBadge().methods.map((m) => m.network),
+      selling().offer().accepts.map((a) => a.network),
+    );
+  });
+
+  it('answers HEAD with headers and no body', async () => {
+    const res = await selling().handle(at(VERIFY_PATH, { method: 'HEAD' }));
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), 'public, max-age=300');
+    assert.equal(await res.text(), '');
+  });
+
+  it('leaves the path alone when not selling, when turned off, and for a write', async () => {
+    const idle = createGateway({ siteUrl: 'https://example.com' });
+    assert.equal(await idle.handle(at(VERIFY_PATH)), null);
+    assert.equal(idle.verificationBadge(), null);
+    assert.equal(await selling({ verifyBadge: false }).handle(at(VERIFY_PATH)), null);
+    assert.equal(await selling().handle(at(VERIFY_PATH, { method: 'POST' })), null);
+  });
+
+  it('still refuses a denied network first', async () => {
+    const res = await selling({ denyCidrs: ['203.0.113.0/24'] }).handle(at(VERIFY_PATH, { headers: { 'x-real-ip': '203.0.113.9' } }));
+    assert.equal(res.status, 403);
   });
 });

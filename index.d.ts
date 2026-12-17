@@ -101,6 +101,8 @@ export interface GatewayOptions {
   path?: string;
   /** Extra paths a refused crawler may still read. */
   openPaths?: string[];
+  /** Answer GET /.well-known/x402-verify with the accepted methods, payee and price while selling. Default true. */
+  verifyBadge?: boolean;
   training?: string[];
   retrieval?: string[];
   /** Who is charged. Default: the training list, substring-matched on the user agent. */
@@ -303,6 +305,8 @@ export interface Gateway {
     bodyOrId: unknown,
     request?: Request,
   ) => Promise<{ token: string; expiresAt: string; days: number; email: string | null; accountId: string | null; ref: string } | null>;
+  /** The body of /.well-known/x402-verify, or null when the gateway is not selling. */
+  verificationBadge(): VerificationBadge | null;
 }
 
 export function createGateway(options: GatewayOptions): Gateway;
@@ -342,6 +346,21 @@ export const RETRIEVAL_AGENTS: string[];
 export function isTrainingAgent(userAgent?: string | null, agents?: string[]): boolean;
 
 export function robotsTxt(options: RobotsOptions & { siteUrl: string }): string;
+
+export interface VerificationBadge {
+  spec: 'x402-verify-badge/v1';
+  version: number;
+  methods: Array<{ key: string; network: string; asset: string; label: string }>;
+  settleFlow: 'verify-then-settle';
+  settleProvider: 'CoinPay';
+  payee?: string;
+  resource?: string;
+  price?: { amount: string; currency: string; minutes: number };
+  generatedAt: string;
+}
+export const VERIFY_PATH: '/.well-known/x402-verify';
+export function buildVerificationBadge(args?: { x402Version?: number; methods?: Array<{ key: string; network: string; asset: string; label: string }>; payee?: string; resource?: string; price?: { amount: string; currency: string; minutes: number } }): VerificationBadge;
+export function verificationBadgeHandler(badge: VerificationBadge): Response;
 
 /** ./edge (also re-exported from the root) */
 export interface Cidr { base: number; mask: number; text: string }

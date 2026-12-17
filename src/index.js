@@ -7,6 +7,7 @@ import { checkoutClient, isEmail, isSessionId, sessionIdFromWebhook, sessionStat
 import { renderNotice, renderPage, renderPassPage } from './page.js';
 import { mintPass, readPass } from './pass.js';
 import { robotsTxt } from './robots.js';
+import { buildVerificationBadge, verificationBadgeHandler, VERIFY_PATH } from './verify-badge.js';
 import { botHitReporter, massCounter } from './mass.js';
 import { nodeUrl, settleNano } from './nano.js';
 import { defaultUserAgent, withUserAgent } from './user-agent.js';
@@ -64,6 +65,7 @@ export { renderNotice, renderPage, renderPassPage } from './page.js';
 export { checkoutClient, sessionIdFromWebhook, sessionState } from './checkout.js';
 export { mintPass, readPass } from './pass.js';
 export { robotsTxt } from './robots.js';
+export { buildVerificationBadge, verificationBadgeHandler, VERIFY_PATH } from './verify-badge.js';
 export { botHitReporter, massCounter } from './mass.js';
 export { canonicalAccount, memoryClaims, newOrderId, orderRepresentative, settleNano } from './nano.js';
 export {
@@ -215,6 +217,7 @@ const APP_API_SEGMENTS = new Set(['auth', 'oauth', 'callback', 'login', 'logout'
  * @param {string} [options.ipSalt]                key for the address hash recorded with a sale; defaults to the pass secret
  * @param {{apiKey?: string, baseUrl?: string, account?: (request: Request) => string|null|Promise<string|null>, expiresInMinutes?: number}|false} [options.checkout]  the human "Buy a day pass" button (CoinPay hosted checkout, any coin or PayPal); on by default with the CoinPay key, shown only once CoinPay serves checkout sessions
  * @param {string} [options.passCookie='crawl_pass']  cookie a pass is also read from
+ * @param {boolean} [options.verifyBadge=true]     answer GET /.well-known/x402-verify with the accepted methods, payee and price (only while selling)
  * @param {string} [options.userAgent]             User-Agent on every outbound call (CoinPay, checkout, reports); defaults to `<host>[/<npm_package_version>] (+<siteUrl>) x402-gateway/<v>`, or X402_USER_AGENT / COINPAY_USER_AGENT
  * @param {typeof fetch} [options.fetch]           for tests
  */
@@ -354,6 +357,23 @@ export function createGateway(options = {}) {
           nano: nanoFor(days),
         })
       : { x402Version: 2, accepts: [] };
+
+  /**
+   * What /.well-known/x402-verify says: the methods this gateway really
+   * offers (XNO only when a Nano payee is set), the payee and the price.
+   * Null when the gateway is not selling, so nothing claims a shop that
+   * would answer with an empty offer.
+   */
+  const verificationBadge = () =>
+    enabled
+      ? buildVerificationBadge({
+          x402Version: 2,
+          methods: o.nano ? [...METHODS, { key: 'xno_nano', network: 'nano', asset: 'XNO', label: 'XNO on Nano' }] : METHODS,
+          payee: o.payTo,
+          resource: buyUrl,
+          price: { amount: (o.priceCents / 100).toFixed(2), currency: o.currency, minutes: o.passMinutes },
+        })
+      : null;
 
   const receipt = (days = 1, extra = {}) => ({
     ...offer(days),
@@ -1129,6 +1149,18 @@ export function createGateway(options = {}) {
 
     const path = new URL(request.url).pathname;
     if (path === o.path) return sell(request);
+    /*
+     * The verification badge: what this gateway sells, for a directory or a
+     * buyer agent that would otherwise have to provoke a 402 to find out.
+     * Only when selling, and only for a read; anything else is the site's.
+     */
+    if (path === VERIFY_PATH && o.verifyBadge && (request.method === 'GET' || request.method === 'HEAD')) {
+      const badge = verificationBadge();
+      if (badge) {
+        const answer = verificationBadgeHandler(badge);
+        return request.method === 'HEAD' ? new Response(null, { status: 200, headers: answer.headers }) : answer;
+      }
+    }
     if (path.startsWith(`${checkoutPath}`) && (path === checkoutPath || path.startsWith(`${checkoutPath}/`))) {
       const answer = await checkoutRoute(request, path);
       if (answer) return answer;
@@ -1373,6 +1405,8 @@ export function createGateway(options = {}) {
      */
     offer,
     receipt,
+    /** The body of /.well-known/x402-verify, or null when the gateway is not selling. */
+    verificationBadge,
     /** robots.txt with this gateway's lists and sales path. */
     robotsTxt: (extra = {}) =>
       robotsTxt({
@@ -1549,6 +1583,7 @@ function normalise(options) {
     header: String(options.header ?? 'x-crawl-pass').toLowerCase(),
     path: options.path ?? '/crawl',
     openPaths: options.openPaths ?? [],
+    verifyBadge: options.verifyBadge !== false,
     denyCidrs: options.denyCidrs ?? [],
     chargeSpoofedBrowsers: Boolean(options.chargeSpoofedBrowsers),
     chargeStaleBrowsers: options.chargeStaleBrowsers !== false,
