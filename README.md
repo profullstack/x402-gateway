@@ -229,6 +229,13 @@ A residential swarm that fetches one page per address passes every per-address t
 
 **A forged referrer pays (0.20.0).** A page load with `Sec-Fetch-Site: none` (a typed address or a bookmark) never carries a `Referer` in a real browser. One that names this site anyway was written by hand, and a residential swarm of real Chrome does exactly that on about one request in five. It gets the 402 offer. It runs after `exempt`, the app paths, passes, Power Keys, `authenticate` and the open paths, so anyone the site recognises is never judged by it, and welcome crawlers are skipped. `forgedReferrer: false` turns it off; refusals are reported to CrawlProof as `bot:forged_referer`.
 
+**A slow swarm that solves the challenge pays (0.21.0, `coldDirect`, off by default).** A swarm reading a fifth of the surge rate never trips it, and one that runs the challenge on every page reads through a surge. What it cannot change is how it arrives: every load is a navigation nobody started from a page (`Sec-Fetch-Site: none`, no Referer) straight to a deep page, from an address that has never followed a link here. People reach deep pages by links. With `coldDirect: true`, those loads are counted over every address, and past 20 in 300 seconds each is answered with the 402 offer, whatever it has proved, until the rate has stayed under for 30 minutes. The homepage, links from search engines and other sites, navigation inside the site, passes, Power Keys, `authenticate`, app and open paths and welcome crawlers are untouched, and an address that followed a link inside the site in the last day is never judged.
+
+```js
+createGateway({ ..., coldDirect: true }); // or { requests: 20, windowSeconds: 300, holdSeconds: 1800, paths: ['/b/'] }
+gateway.coldDirectState(); // { on, count, threshold, since, until, peak, known, reported }
+```
+
 Every refusal is counted and posted to CrawlProof once a minute (`/api/tracker/v1/bot-hits`, bucket `bot:swarm`, keyed by the site's hostname), so the swarm shows on the stats page as bot traffic instead of vanishing behind a 402 that carries no beacon.
 
 ```js

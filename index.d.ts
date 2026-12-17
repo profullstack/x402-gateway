@@ -123,6 +123,8 @@ export interface GatewayOptions {
   /** Mass-scrape gate, ON by default (`false` turns it off). Past `requests` anonymous page loads per `windowSeconds` site-wide (default 60/min), every anonymous page load is answered 402 with the x402 offer for `holdSeconds` (default 1800); one address past `perAddress` (default 120/hour) pays too. Runs before `exempt`. Refusals are reported to CrawlProof as `bot:swarm`. */
   /** 402 a page load with Sec-Fetch-Site: none and a Referer naming this site (0.20). Default true. */
   forgedReferrer?: boolean;
+  /** Sell to page loads nobody started from a page (`Sec-Fetch-Site: none`) from addresses that never followed a link here, once they pass `requests` per `windowSeconds` site-wide (default 20 in 300 s). Off by default. */
+  coldDirect?: boolean | { requests?: number; windowSeconds?: number; holdSeconds?: number; knownSeconds?: number; paths?: string[] };
   massScrape?: { paths?: string[]; requests?: number; windowSeconds?: number; holdSeconds?: number; perAddress?: { requests: number; windowSeconds?: number } | false; report?: { url?: string; token?: string; site?: string; bucket?: string; everySeconds?: number } | false; onChange?: (state: MassScrapeState) => void } | false;
   /** SEO resellers: charged, and refused in robots.txt. Default SCRAPER_AGENTS. */
   scrapers?: string[];
@@ -278,6 +280,8 @@ export interface Gateway {
   passFrom: (request: Request) => string | null;
   /** Whether that token opens the site: a live day pass this gateway minted, or a valid, unrevoked Power Key. */
   verifyPass: (token: string | null) => Promise<boolean>;
+  /** The cold-direct gate's counter. Null when `coldDirect` is off. */
+  coldDirectState: () => (MassScrapeState & { known: number }) | null;
   /** Whether the gateway's own rules charge this request (lists, spoofed or stale browser). */
   isPaid: (request: Request) => boolean;
   /** Whether this is a welcome search crawler whose address matches its name. */

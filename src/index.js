@@ -203,6 +203,7 @@ const APP_API_SEGMENTS = new Set(['auth', 'oauth', 'callback', 'login', 'logout'
  * @param {number|{requests: number, windowSeconds?: number, paths?: string[], identify?: (request: Request) => string|null, store?: object}|false} [options.suspectAllowance]  requests charged only for a spoofed, stale or headless browser string read this many pages per address first (default 20 an hour); with `paths`, only on those paths or prefixes (a trailing / is a prefix, but '/' alone is the homepage); false charges them on the first request
  * @param {{paths: string[], requests?: number, windowSeconds?: number, holdSeconds?: number, perAddress?: {requests: number, windowSeconds?: number}|false, report?: {url?: string, token?: string, site?: string, bucket?: string, everySeconds?: number}, onChange?: (state: object) => void}|false} [options.massScrape]  when anonymous reads of these paths, summed over every address, pass `requests` per `windowSeconds` (default 60 a minute), every read there without a pass is answered 402 with the x402 offer until the rate has stayed under for `holdSeconds` (default 1800); with `perAddress` (default 60 an hour) one address reading past it pays too. Passes, Power Keys, `exempt`, `authenticate` and welcome crawlers are untouched. With `report`, the refused requests are posted to CrawlProof as bot hits (bucket `bot:swarm`) once a minute. On by default (`false` turns it off); with no `paths` it counts every page load but the homepage. `report` defaults to the siteUrl hostname with no token; `report: false` stops it
  * @param {boolean} [options.forgedReferrer=true]  answer 402 to a page load with `Sec-Fetch-Site: none` and a Referer naming this site (browsers never send both); passes, Power Keys, `exempt`, `authenticate`, app paths, open paths and welcome crawlers are untouched. Counted to CrawlProof as `bot:forged_referer` when massScrape reports
+ * @param {boolean|{requests?: number, windowSeconds?: number, holdSeconds?: number, knownSeconds?: number, paths?: string[]}} [options.coldDirect]  sell to a swarm slow enough to stay under `massScrape` that solves the challenge on every page: when page loads nobody started from a page (`Sec-Fetch-Site: none`: a typed address, a bookmark, a new window) from addresses that have never followed a link inside this site, summed over every address, pass `requests` per `windowSeconds` (default 20 in 300 s), every such load is answered 402 with the x402 offer, a challenge proof notwithstanding, until the rate has stayed under for `holdSeconds` (default 1800). The homepage, links from search engines and other sites, in-site navigation, passes, Power Keys, `authenticate`, app paths, open paths and welcome crawlers are untouched; an address that followed a link inside the site in the last `knownSeconds` (default 86400) is never judged. Off by default; `true` takes the defaults. Counted to CrawlProof as `bot:swarm` when massScrape reports
  * @param {string[]|false} [options.appPaths]       extra sign-in, account and payment paths never charged, added to APP_PATHS; `false` charges them like any page
  * @param {string} [options.secret]                pass signing secret; defaults to the CoinPay key
  * @param {Record<string,string>|false} [options.powerKeys]  kid -> public key of the Power Keys honoured as a pass; defaults to Profullstack's, `false` switches it off
@@ -234,6 +235,11 @@ export function createGateway(options = {}) {
   // Forged-referrer refusals go to the same CrawlProof endpoint, in their own bucket.
   const forgedReport =
     o.forgedReferrer && o.massScrape?.report ? botHitReporter({ ...o.massScrape.report, bucket: 'bot:forged_referer' }, o.fetch) : null;
+
+  // Cold direct loads (0.21): their own site-wide counter, and the addresses seen following a link here.
+  const cold = o.coldDirect ? massCounter(o.coldDirect) : null;
+  const coldKnown = new Map();
+  const coldReport = cold && o.massScrape?.report ? botHitReporter(o.massScrape.report, o.fetch) : null;
 
   const money = (cents) => `${(cents / 100).toFixed(2)} ${o.currency}`;
   const price = money(o.priceCents);
@@ -1041,6 +1047,55 @@ export function createGateway(options = {}) {
   }
 
   /**
+   * Cold direct loads (0.21). pit.world 2026-12-17: one Chrome profile on a
+   * new proxy address for every listing page, ~750 pages an hour, each a
+   * navigation nobody started from a page (`Sec-Fetch-Site: none`, no Referer)
+   * straight to a deep page. It ran at a fifth of the mass-scrape rate, so it
+   * never tripped a surge by itself, and when a surge was on it solved the
+   * challenge on every page (two requests an address, the second with the
+   * cookie) and read free: paying a second of script per page is a price a
+   * swarm is glad to pay.
+   *
+   * What it cannot change without becoming a browser somebody is using is how
+   * it arrives. People reach a deep page by a link: from a search engine
+   * (cross-site), from this site (same-origin). A typed address, a bookmark or
+   * a link opened from another app is the rare case, and it is rarer still from
+   * an address that has never followed a link here. So those are counted over
+   * every address, and past the rate each one is sold a pass, whatever it has
+   * proved, until the rate has stayed under for `holdSeconds`. The refusals are
+   * counted too, or selling would end the surge that selling answers.
+   */
+  async function coldGate(request, path) {
+    if (request.method !== 'GET' && request.method !== 'HEAD') return null;
+    if (path === '/' || !isPageLoad(request)) return null;
+    if (o.coldDirect.paths && !meters(o.coldDirect, path)) return null;
+    const site = (request.headers.get('sec-fetch-site') ?? '').trim().toLowerCase();
+    if (!site) return null;
+    const ip = clientIp(request);
+    const t = Date.now();
+    if (site === 'same-origin' || site === 'same-site') {
+      // Followed a link inside the site: this address is somebody reading.
+      if (ip) {
+        coldKnown.delete(ip);
+        coldKnown.set(ip, t + o.coldDirect.knownSeconds * 1000);
+        if (coldKnown.size > 50_000) coldKnown.delete(coldKnown.keys().next().value);
+      }
+      return null;
+    }
+    if (site !== 'none') return null;
+    if (o.appPaths && isAppPath(path, o.appPaths)) return null;
+    if (isOpen(path)) return null;
+    if (ip && coldKnown.get(ip) > t) return null;
+    if (await honours(passFrom(request))) return null;
+    if ((await authenticated(request)) === true) return null;
+    if (isWelcome(request)) return null;
+
+    if (!cold.hit().on) return null;
+    coldReport?.count(path);
+    return sell(request, { mass: { heavy: false, surge: true } });
+  }
+
+  /**
    * The challenge a surge asks browsers to pass: the site's own when it has
    * one, else a script with 16 bits of proof of work. Null without a secret to
    * sign it, and then a surge sells to everyone as before 0.19.
@@ -1111,6 +1166,11 @@ export function createGateway(options = {}) {
      * and a swarm can send one. A site's VERIFIED credential (`authenticate`)
      * still reads, as do welcome crawlers and the sign-in and app paths.
      */
+    // Cold direct loads first: a swarm that solves the challenge is past the mass gate.
+    if (cold) {
+      const answer = await coldGate(request, path);
+      if (answer) return answer;
+    }
     if (mass) {
       const answer = await massGate(request, path);
       if (answer) return answer;
@@ -1284,9 +1344,13 @@ export function createGateway(options = {}) {
     verifyPass: honours,
     /** The mass-scrape gate's counter: on, the current rate, since/until. Null when off. */
     massScrapeState: () => (mass ? { ...mass.state(), reported: massReport?.sent() ?? null } : null),
+    /** The cold-direct gate's counter, and how many addresses it knows as readers. Null when off. */
+    coldDirectState: () => (cold ? { ...cold.state(), known: coldKnown.size, reported: coldReport?.sent() ?? null } : null),
     /** Post any counted bot hits now (tests, shutdown). */
     flushBotHits: () =>
-      Promise.all([massReport?.flush() ?? null, forgedReport?.flush() ?? null]).then(([a, b]) => (a === null && b === null ? null : Boolean(a ?? true) && Boolean(b ?? true))),
+      Promise.all([massReport?.flush() ?? null, forgedReport?.flush() ?? null, coldReport?.flush() ?? null]).then((sent) =>
+        sent.every((x) => x === null) ? null : sent.every((x) => Boolean(x ?? true)),
+      ),
     /**
      * Whether a request is a charged crawler by this gateway's rules (the
      * lists, a spoofed or a stale browser string), and whether it is a welcome
@@ -1511,6 +1575,7 @@ function normalise(options) {
         : null,
     massScrape: normaliseMass(options.massScrape, siteUrl),
     forgedReferrer: options.forgedReferrer !== false,
+    coldDirect: normaliseCold(options.coldDirect),
     welcome: options.welcome === false ? null : (options.welcome ?? WELCOME_CRAWLERS),
     verifiedRetrieval: options.verifiedRetrieval === false ? null : (options.verifiedRetrieval ?? VERIFIED_RETRIEVAL),
     retrieval: options.retrieval ?? RETRIEVAL_AGENTS,
@@ -1540,6 +1605,20 @@ function normaliseBotQuota(input) {
   const config = input === undefined ? null : typeof input === 'number' ? { requests: input } : input;
   if (!config) return null;
   return normaliseQuota({ ...config, store: config.store ?? defaultBotQuotaStore });
+}
+
+/** Off unless asked for: `true` for the defaults, or an object. */
+function normaliseCold(input) {
+  if (!input) return null;
+  const config = typeof input === 'object' ? input : {};
+  const pos = (v, d) => (Number.isFinite(v) && v > 0 ? v : d);
+  return {
+    paths: Array.isArray(config.paths) && config.paths.length ? config.paths : null,
+    requests: pos(config.requests, 20),
+    windowSeconds: pos(config.windowSeconds, 300),
+    holdSeconds: pos(config.holdSeconds, 1800),
+    knownSeconds: pos(config.knownSeconds, 86400),
+  };
 }
 
 function normaliseMass(input, siteUrl) {
