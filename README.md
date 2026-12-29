@@ -91,6 +91,8 @@ export const GET = robotsRoute(gateway, { disallow: ['/login', '/api/'] });
 | `path` | `/crawl` | the sales page |
 | `openPaths` | `[]` | extra paths a refused crawler may read (`robots.txt`, every sitemap (`/sitemap*.xml`, `/sitemaps/`), the sales page, `security.txt` and `.well-known/` always are) |
 | `verifyBadge` | `true` | answer `GET /.well-known/x402-verify` with the accepted methods, payee and price (see below); `false` leaves the path to the site |
+| `pricingFallback` | `true` | Hono adapter only: answer GET and HEAD of `pricingPath` with the pricing page when the app itself answers 404 there (see "A pricing page for every site"). An app with its own route is never touched; `false` restores the adapter as it was before 0.23 |
+| `pricingPath` | `/pricing` | the address the pricing fallback answers, with or without a trailing slash |
 | `isPaidAgent` | training + scraper + headless lists | `(userAgent) => boolean` |
 | `botQuota` | off | opt-in (e.g. `100`) free development requests per minute for declared paid crawlers; accepts the same store and identity options as `freeQuota`, or `false` to disable |
 | `scrapers` | `SCRAPER_AGENTS` | SEO resellers (AhrefsBot, SemrushBot, MJ12bot, DataForSeoBot, ...): charged and refused in robots.txt |
@@ -273,6 +275,71 @@ A directory or a buyer agent should not have to provoke a 402 to learn what a si
 ```
 
 Nothing in it is new: the payee, the methods and the price are what every 402 offer already says. It is CORS-open and cached for five minutes. XNO is listed only when `nano` is set. A gateway that is not selling does not answer the path, `verifyBadge: false` turns it off, and `gateway.verificationBadge()` returns the same object for a site that serves it from a route of its own.
+
+## A pricing page for every site
+
+`/pricing` is where people and AI agents look for a price, and most sites that mount this gateway had nothing there. Since 0.23 the gateway has a pricing page of its own: what is free, what a pass costs, what it unlocks and how to buy one.
+
+```js
+const response = await gateway.pricing(request); // GET or HEAD; anything else is 405
+```
+
+A browser gets a plain HTML page in the style of the sales page, titled "Pricing · <siteName>". `Accept: application/json` or `?format=json` gets the same facts as JSON (`?format=html` forces the page):
+
+```json
+{
+  "site": { "name": "Example", "url": "https://example.com" },
+  "free": {
+    "people": { "requests": 100, "windowSeconds": 60, "per": "address", "paths": null },
+    "pageLoads": { "requests": 120, "windowSeconds": 3600, "per": "address", "paths": null },
+    "crawlers": { "requests": 0, "windowSeconds": null, "per": "address", "paths": null, "impostors": true },
+    "suspectBrowsers": { "requests": 20, "windowSeconds": 3600, "per": "address", "paths": null, "kinds": ["headless", "stale"] },
+    "welcomeCrawlers": { "requests": null, "windowSeconds": null, "per": "address", "paths": null, "kinds": ["search", "retrieval"] },
+    "challenge": null,
+    "forgedReferrer": true,
+    "surge": "check"
+  },
+  "pass": { "usdPerDay": 1, "maxDays": 30, "minutes": 1440, "price": "1.00 USD", "header": "x-crawl-pass", "unlocks": [], "buy": "https://example.com/crawl" },
+  "checkout": "coinpay",
+  "how": "https://example.com/crawl?format=html"
+}
+```
+
+Every number is read from the gateway's resolved options, the same ones `handle` enforces, so the page cannot drift from the gate:
+
+| Key | Read from | Meaning |
+| --- | --- | --- |
+| `free.people` | `freeQuota` | ordinary callers, people and programs. `requests: null` means the gateway does not count them. With `paths`, only those paths are counted |
+| `free.pageLoads` | `massScrape.perAddress` | page loads one address makes before reading takes a pass. Without `paths` the homepage is not counted. `null` when the rule is off |
+| `free.crawlers` | `botQuota`, `chargeImpostors` | crawlers the lists charge. `requests: 0` means a pass from the first request. With `paths`, the allowance holds only there. `impostors` is true when a request wearing a welcome search crawler's name from outside its ranges is charged with them |
+| `free.suspectBrowsers` | `suspectAllowance` | a browser string that does not add up; `kinds` says which of `headless`, `stale` (`chargeStaleBrowsers`) and `spoofed` (`chargeSpoofedBrowsers`) the site singles out. `null` when it singles out none |
+| `free.welcomeCrawlers` | `welcome`, `verifiedRetrieval`, `retrieval` | crawlers let through uncounted; `kinds` says which: `search` (only while `welcome` is on) and `retrieval`. `null` when the site welcomes none |
+| `free.challenge` | `challenge` | `{ paths, some }`: paths where a browser runs the script check before reading and any other program needs a pass; `some` when `when` picks the requests. `null` without a challenge, or without a secret to sign it |
+| `free.forgedReferrer` | `forgedReferrer` | whether a page load with a forged referrer is sold a pass on its first request |
+| `free.surge` | `massScrape`, `coldDirect` | the site-wide gates: `"check"` (during a bulk scrape a page load without a pass is asked for a browser check or a pass), `"pass"` (`coldDirect` alone: direct loads are sold a pass), or `null` |
+| `pass.usdPerDay`, `pass.price` | `priceCents` | US dollars for one pass term, as a number and as the sales page prints it |
+| `pass.minutes` | `passMinutes` | how long one term lasts: 1440, a day, unless the site changed it |
+| `pass.maxDays` | `maxDays` | the most terms one purchase buys |
+| `pass.unlocks` | `benefits` | what the site says a pass unlocks, or an empty list |
+| `pass.buy`, `how` | `siteUrl`, `path` | where an x402 client pays, and the sales page as HTML |
+| `checkout` | | `"coinpay"` when the Buy button shows, `"x402"` when the site sells over x402 only, `null` while payments are not switched on |
+
+In every allowance `per` is `"address"`, or `"caller"` when the site supplied `identify` or handed the allowance in. The keys are stable. The page states the limits of the gateway that serves it, and says so; `denyCidrs`, `exempt` and `authenticate` are not pricing and are not on it.
+
+The Buy button is the sales page's own form, posted to the same `/crawl/checkout`, and it shows under the same rule: a CoinPay key, `checkout` not `false`, and CoinPay serving checkout sessions. When it does not show, the page gives the x402 steps instead, and without a key and a `payTo` it says that payments are not switched on. When a pass term is not a day (`passMinutes`), the pricing page names the term as it is, in the Buy form too. The page reads and sets no cookie, spends nothing from any allowance, and is the same for everyone, so it is sent with `Cache-Control: public, max-age=300` and `Vary: Accept`. One answer is `private` instead: JSON chosen by the Accept header alone, because it shares its address with the HTML page and a shared cache that ignores `Vary` would hand it to the next browser. `?format=json` has an address of its own and is public. Unlike the sales page, the pricing page is not `noindex`.
+
+**Hono: answered automatically.** With `x402Gateway` mounted on `*`, a GET or HEAD for exactly `/pricing` or `/pricing/` goes to the app first, and only when the app answers 404 is that 404 replaced with the pricing page. An app with its own `/pricing`, whatever it answers (a page, a redirect, an error), is never touched. Such a request does not pass through the gateway's gate, so the gateway neither charges nor counts it, and that holds for an app's own pricing page as well. Two rules stay ahead of it: `denyCidrs` is still answered 403, and a request carrying a payment proof still goes to the sale. Middleware registered after the gateway (a throttle, say) still runs and still counts the request; `@profullstack/throttle` skips the gateway's `openPaths`, so adding `'/pricing'` there keeps it out of that count too. `pricingPath` moves the address; `pricingFallback: false` switches all of this off and every request goes through the gate as before 0.23. If the sales page itself lives at `pricingPath`, the sales page keeps the address.
+
+**Next.js: one line.** A Next proxy runs before the app and cannot see that the app would answer 404, so there is no automatic fallback. Mount the page as a route, and add it to `openPaths` so the proxy does not charge or count it:
+
+```ts
+// app/pricing/route.ts
+import { pricingRoute } from '@profullstack/x402-gateway/next';
+import { gateway } from '../../proxy'; // created with openPaths: ['/pricing']
+export const GET = pricingRoute(gateway);
+```
+
+**A limit the gateway does not hold.** The page states the gateway's own rules. A site that meters every route with a counter of its own (`@profullstack/throttle`, which calls `gateway.sell` when it runs out) has an allowance the gateway cannot see, so hand it in from the counter's own configuration and the page states it in place of `freeQuota`: `gateway.pricing(request, { quota: { requests, windowSeconds } })`, or `pricingRoute(gateway, { quota })`. In Hono, a route of the site's own at `/pricing` that does this takes precedence over the fallback.
 
 ## Who paid, and where
 

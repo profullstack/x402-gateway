@@ -4,7 +4,7 @@ import { clientIp, compileCidrs, impostorCrawler, inCidrs, isSpoofedBrowser, isS
 import { memoryQuotaStore, meters, normaliseQuota, quotaHeaders, spend } from './quota.js';
 import { challengePage, challengeToken, cookieValue, passedChallenge, stylesheetResponse } from './challenge.js';
 import { checkoutClient, isEmail, isSessionId, sessionIdFromWebhook, sessionState } from './checkout.js';
-import { renderNotice, renderPage, renderPassPage } from './page.js';
+import { renderNotice, renderPage, renderPassPage, renderPricingPage } from './page.js';
 import { mintPass, readPass } from './pass.js';
 import { robotsTxt } from './robots.js';
 import { buildVerificationBadge, verificationBadgeHandler, VERIFY_PATH } from './verify-badge.js';
@@ -61,7 +61,7 @@ export {
   stylesheetResponse,
   stylesheetToken,
 } from './challenge.js';
-export { renderNotice, renderPage, renderPassPage } from './page.js';
+export { renderNotice, renderPage, renderPassPage, renderPricingPage } from './page.js';
 export { checkoutClient, sessionIdFromWebhook, sessionState } from './checkout.js';
 export { mintPass, readPass } from './pass.js';
 export { robotsTxt } from './robots.js';
@@ -218,6 +218,8 @@ const APP_API_SEGMENTS = new Set(['auth', 'oauth', 'callback', 'login', 'logout'
  * @param {{apiKey?: string, baseUrl?: string, account?: (request: Request) => string|null|Promise<string|null>, expiresInMinutes?: number}|false} [options.checkout]  the human "Buy a day pass" button (CoinPay hosted checkout, any coin or PayPal); on by default with the CoinPay key, shown only once CoinPay serves checkout sessions
  * @param {string} [options.passCookie='crawl_pass']  cookie a pass is also read from
  * @param {boolean} [options.verifyBadge=true]     answer GET /.well-known/x402-verify with the accepted methods, payee and price (only while selling)
+ * @param {boolean} [options.pricingFallback=true]  let the Hono adapter answer GET and HEAD of `pricingPath` with `gateway.pricing()` when the app itself answers 404 there; an app with its own route is left alone, and `false` restores the adapter as it was before 0.23
+ * @param {string} [options.pricingPath='/pricing']  the address the pricing fallback answers (and that address with a trailing slash)
  * @param {string} [options.userAgent]             User-Agent on every outbound call (CoinPay, checkout, reports); defaults to `<host>[/<npm_package_version>] (+<siteUrl>) x402-gateway/<v>`, or X402_USER_AGENT / COINPAY_USER_AGENT
  * @param {typeof fetch} [options.fetch]           for tests
  */
@@ -1013,6 +1015,199 @@ export function createGateway(options = {}) {
     return null;
   }
 
+  /* ------------------------------------------------------------- pricing -- */
+
+  /**
+   * One allowance as the pricing page states it, read off a resolved quota.
+   * `requests: null` means this kind of caller is not counted; `none` is what
+   * a caller with no quota gets (null: uncounted, 0: nothing free).
+   */
+  const allowance = (quota, none = null, extra = {}) => ({
+    requests: quota ? quota.requests : none,
+    windowSeconds: quota ? quota.windowSeconds : null,
+    per: quota?.identify ? 'caller' : 'address',
+    paths: quota?.paths ?? null,
+    ...extra,
+  });
+
+  /**
+   * What is free here, by kind of caller, from the rules `handle` enforces:
+   * `freeQuota` for ordinary callers, the mass-scrape gate's per-address page
+   * loads, `botQuota` for the crawlers the lists charge (and impostors, which
+   * are charged with them), `suspectAllowance` for a browser string that does
+   * not add up, the welcome lists, the script challenge, the forged-referrer
+   * rule and the site-wide gates. A whole entry is null when this site has no
+   * such rule.
+   *
+   * `handed` is the allowance of a counter the gateway does not hold (an
+   * app-wide throttle that meters every route and calls `sell` when it runs
+   * out), stated in place of `freeQuota` exactly as `sell` quotes it on a 402.
+   */
+  const freeTier = (handed = null) => {
+    const own =
+      handed && Number.isFinite(handed.requests) && handed.requests >= 1 && Number.isFinite(handed.windowSeconds) && handed.windowSeconds > 0
+        ? {
+            requests: Math.floor(handed.requests),
+            windowSeconds: Math.floor(handed.windowSeconds),
+            per: 'caller',
+            paths: Array.isArray(handed.paths) && handed.paths.length ? handed.paths.map(String) : null,
+          }
+        : null;
+    const kinds = [o.headless.length ? 'headless' : null, o.chargeStaleBrowsers ? 'stale' : null, o.chargeSpoofedBrowsers ? 'spoofed' : null].filter(Boolean);
+    const perAddress = o.massScrape?.perAddress ?? null;
+    /*
+     * Who `isWelcome` lets through: search crawlers checked by address
+     * (`welcome`), retrieval crawlers checked by address (`verifiedRetrieval`),
+     * and retrieval names no address-checked list claims. A name on a checked
+     * list is never believed on the name alone, switched off or not.
+     */
+    const checked = [...WELCOME_CRAWLERS, ...VERIFIED_RETRIEVAL, ...(o.welcome ?? []), ...(o.verifiedRetrieval ?? [])].map((c) => c.token.toLowerCase());
+    const named = o.retrieval.some((name) => !checked.some((token) => String(name).toLowerCase().includes(token)));
+    const welcomed = [o.welcome?.length ? 'search' : null, o.verifiedRetrieval?.length || named ? 'retrieval' : null].filter(Boolean);
+    return {
+      people: own ?? allowance(o.freeQuota),
+      pageLoads: perAddress ? allowance(perAddress, null, { per: 'address', paths: o.massScrape.paths }) : null,
+      crawlers: allowance(o.botQuota, 0, { impostors: Boolean(o.chargeImpostors && o.welcome?.length) }),
+      suspectBrowsers: kinds.length ? allowance(o.suspectAllowance, 0, { kinds }) : null,
+      welcomeCrawlers: welcomed.length ? allowance(null, null, { kinds: welcomed }) : null,
+      // Paths a caller must run the script challenge on before reading; `some` when the site's `when` picks the requests.
+      challenge: o.challenge && secret ? { paths: o.challenge.paths, some: Boolean(o.challenge.when) } : null,
+      // A page load whose headers say nobody followed a link, yet names this site as its referrer, is sold a pass.
+      forgedReferrer: o.forgedReferrer,
+      // The site-wide gates: 'check' (massScrape: a browser check or a pass during a surge), 'pass' (coldDirect alone: direct loads are sold a pass).
+      surge: o.massScrape ? 'check' : o.coldDirect ? 'pass' : null,
+    };
+  };
+
+  /** What the x402 offer is payable in, in words: the methods `offer()` lists. */
+  const payableIn = () => [...METHODS.map((m) => m.label), ...(nanoFor(1) ? ['XNO on Nano'] : [])];
+
+  /*
+   * One copy for everyone, for five minutes. The exception is JSON chosen by
+   * the Accept header alone: it shares its address with the HTML page, and a
+   * shared cache that ignores `Vary` would hand it to the next browser, so
+   * that one answer is `private`. `?format=json` has an address of its own.
+   */
+  const pricingCache = (shared) => ({ 'cache-control': `${shared ? 'public' : 'private'}, max-age=300`, vary: 'Accept' });
+
+  /**
+   * The pricing page: what is free, what a pass costs and how to buy one, as
+   * HTML for a browser or JSON for `Accept: application/json` (`?format=json`
+   * and `?format=html` settle it whatever the Accept header says).
+   *
+   * Every number is read from this gateway's resolved options, so the page
+   * cannot disagree with what `handle` enforces. It reads no cookie and sets
+   * none, spends nothing against any allowance, and carries no per-caller
+   * state, so it is cacheable for everyone. GET and HEAD only. It states this
+   * gateway's rules: a limit the site keeps by other means is not on it
+   * unless it is handed in as `context.quota`.
+   *
+   * The Buy button is the sales page's own form, posted to the same checkout
+   * route, and like there it shows only while CoinPay serves checkout
+   * sessions; otherwise the page gives the x402 steps instead.
+   *
+   * @param {Request} request
+   * @param {{quota?: {requests: number, windowSeconds: number, paths?: string[]}|null}} [context]  the allowance of a counter the site keeps itself, stated in place of `freeQuota`
+   * @returns {Promise<Response>}
+   */
+  async function pricing(request, context = {}) {
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      return json({ error: 'The pricing page is read with GET or HEAD.' }, 405, { allow: 'GET, HEAD' });
+    }
+    const url = new URL(request.url);
+    const format = url.searchParams.get('format');
+    const accept = String(request.headers.get('accept') ?? '').toLowerCase();
+    const asJson = format === 'json' || (format !== 'html' && !wantsHtml(accept) && accept.includes('application/json'));
+    const headers = asJson
+      ? { 'content-type': 'application/json; charset=utf-8', ...pricingCache(format === 'json'), 'access-control-allow-origin': '*' }
+      : { 'content-type': 'text/html; charset=utf-8', ...pricingCache(true) };
+    if (request.method === 'HEAD') return new Response(null, { status: 200, headers });
+
+    const hosted = Boolean(enabled && cpCheckout && (await cpCheckout.available()));
+    const free = freeTier(context?.quota ?? null);
+    if (asJson) {
+      const body = {
+        site: { name: o.siteName, url: o.siteUrl },
+        free,
+        pass: {
+          usdPerDay: Number((o.priceCents / 100).toFixed(6)),
+          maxDays: o.maxDays,
+          minutes: o.passMinutes,
+          price,
+          header: o.header,
+          unlocks: o.benefits ?? [],
+          buy: buyUrl,
+        },
+        checkout: hosted ? 'coinpay' : enabled ? 'x402' : null,
+        how: howUrl,
+      };
+      return new Response(JSON.stringify(body, null, 2), { status: 200, headers });
+    }
+    // The address as it was asked for, without a trailing slash: where the form says the buyer started.
+    const here = url.pathname.replace(/\/+$/, '');
+    const from = here.startsWith('/') && !here.startsWith('//') && here.length <= 1024 ? here : o.pricingPath;
+    const body = renderPricingPage({
+      siteName: o.siteName,
+      siteUrl: o.siteUrl,
+      pricingUrl: `${o.siteUrl}${from}`,
+      buyUrl,
+      howUrl,
+      price,
+      minutes: o.passMinutes,
+      maxDays: o.maxDays,
+      maxTotal: money(o.priceCents * o.maxDays),
+      header: o.header,
+      enabled,
+      free,
+      benefits: o.benefits,
+      powerKey: o.powerKeys ? { shop: SHOP_URL, header: POWER_KEY_HEADER } : null,
+      checkout: hosted ? { action: checkoutPath, from, days: 1 } : null,
+      methods: payableIn(),
+    });
+    return new Response(body, { status: 200, headers });
+  }
+
+  /*
+   * The addresses the adapters' pricing fallback answers. None when it is
+   * switched off, and none when `pricingPath` is an address the gateway
+   * already answers itself (the sales page and its checkout routes, the
+   * verification badge, the challenge stylesheet): those keep working as they
+   * always have.
+   */
+  const pricingTaken =
+    o.pricingPath === o.path ||
+    o.pricingPath.startsWith(`${o.path}/`) ||
+    o.pricingPath === VERIFY_PATH ||
+    Boolean(o.challenge?.cssPath && `${o.pricingPath}/`.startsWith(o.challenge.cssPath));
+  const pricingPaths = o.pricingFallback && !pricingTaken ? [o.pricingPath, `${o.pricingPath}/`] : [];
+
+  /**
+   * Whether an adapter should let the app answer this request and put the
+   * pricing page in place of a 404: a GET or HEAD for exactly `pricingPath`
+   * (or that with a trailing slash) while `pricingFallback` is on.
+   *
+   * Such a request skips `handle`, so reading the price is never charged and
+   * never counted. Two rules that cost nothing to keep stay ahead of it: a
+   * denied network is still refused, and a request carrying a payment proof
+   * still goes to the sale.
+   *
+   * @param {Request} request
+   * @returns {boolean}
+   */
+  function isPricingFallback(request) {
+    if (!pricingPaths.length) return false;
+    if (request.method !== 'GET' && request.method !== 'HEAD') return false;
+    let path;
+    try {
+      path = new URL(request.url).pathname;
+    } catch {
+      return false;
+    }
+    if (!pricingPaths.includes(path)) return false;
+    if (denied.length && inCidrs(clientIp(request), denied)) return false;
+    return !hasProof(request);
+  }
+
   /** The mass-scrape gate: a 402 when it is on (or this address reads too much), else null. */
   async function massGate(request, path) {
     if (request.method !== 'GET' && request.method !== 'HEAD') return null;
@@ -1432,6 +1627,10 @@ export function createGateway(options = {}) {
     checkoutWebhook,
     /** Mint the pass for a paid checkout session, from a webhook body or a session id. */
     checkoutPaid,
+    /** The pricing page (Fetch Request -> Response): HTML for a browser, JSON for `Accept: application/json`. */
+    pricing,
+    /** Whether an adapter's pricing fallback may answer this request in place of an app 404. */
+    isPricingFallback,
   };
 }
 
@@ -1584,6 +1783,8 @@ function normalise(options) {
     path: options.path ?? '/crawl',
     openPaths: options.openPaths ?? [],
     verifyBadge: options.verifyBadge !== false,
+    pricingFallback: options.pricingFallback !== false,
+    pricingPath: normalisePricingPath(options.pricingPath),
     denyCidrs: options.denyCidrs ?? [],
     chargeSpoofedBrowsers: Boolean(options.chargeSpoofedBrowsers),
     chargeStaleBrowsers: options.chargeStaleBrowsers !== false,
@@ -1640,6 +1841,12 @@ function normaliseBotQuota(input) {
   const config = input === undefined ? null : typeof input === 'number' ? { requests: input } : input;
   if (!config) return null;
   return normaliseQuota({ ...config, store: config.store ?? defaultBotQuotaStore });
+}
+
+/** Where the pricing fallback answers: an absolute path with no trailing slash, `/pricing` unless it is one. */
+function normalisePricingPath(input) {
+  if (typeof input !== 'string' || !input.startsWith('/') || input.startsWith('//')) return '/pricing';
+  return input.replace(/\/+$/, '') || '/pricing';
 }
 
 /** Off unless asked for: `true` for the defaults, or an object. */

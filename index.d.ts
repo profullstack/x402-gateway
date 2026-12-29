@@ -65,6 +65,95 @@ export interface PageContext {
   checkout?: { action: string; from: string; days: number } | null;
 }
 
+/**
+ * One free allowance, as the pricing page states it. `requests: null` means
+ * this kind of caller is not counted, `0` means nothing is free, and a number
+ * is that many per `windowSeconds`.
+ */
+export interface PricingAllowance {
+  requests: number | null;
+  windowSeconds: number | null;
+  /** What the count is kept against: the caller's address, or an identity the site supplied (`identify`). */
+  per: 'address' | 'caller';
+  /** Paths or prefixes the rule is limited to, or null for all of them. */
+  paths: string[] | null;
+}
+
+/** The body of `gateway.pricing()` for `Accept: application/json` or `?format=json`. Keys are stable. */
+export interface PricingDocument {
+  site: { name: string; url: string };
+  /** What is free, by kind of caller. An entry that is null is a rule this site does not have. */
+  free: {
+    /** Ordinary callers, people and programs: `freeQuota`, or a counter of the site's own handed to `pricing()`. With `paths`, only those are counted. */
+    people: PricingAllowance;
+    /** Page loads one address may make before it needs a pass (`massScrape.perAddress`). Without `paths` the homepage is not counted. */
+    pageLoads: PricingAllowance | null;
+    /** Crawlers the lists charge: `botQuota`. `requests: 0` means a pass from the first request; with `paths`, the allowance holds only there. `impostors`: a request wearing a welcome search crawler's name from outside its ranges is charged with them (`chargeImpostors`). */
+    crawlers: PricingAllowance & { impostors: boolean };
+    /** Browser strings that do not add up (`suspectAllowance`), and which kinds this site singles out. */
+    suspectBrowsers: (PricingAllowance & { kinds: Array<'headless' | 'stale' | 'spoofed'> }) | null;
+    /** Crawlers the site lets through uncounted, and which: `search` (`welcome`), `retrieval` (`verifiedRetrieval`, `retrieval`). Null when it welcomes none. */
+    welcomeCrawlers: (PricingAllowance & { kinds: Array<'search' | 'retrieval'> }) | null;
+    /** Paths where a browser runs the script challenge before reading and any other program needs a pass (`challenge`); `some` when the site's `when` picks the requests. Null without a challenge. */
+    challenge: { paths: string[]; some: boolean } | null;
+    /** Whether a page load with a forged referrer is sold a pass on its first request (`forgedReferrer`). */
+    forgedReferrer: boolean;
+    /** The site-wide bulk-scrape gates: `check` (`massScrape`: a browser check or a pass during a surge), `pass` (`coldDirect` alone: direct loads are sold a pass), or null. */
+    surge: 'check' | 'pass' | null;
+  };
+  pass: {
+    /** US dollars for one pass term. A term is `minutes` long: 1440, a day, unless the site set `passMinutes`. */
+    usdPerDay: number;
+    /** The most terms one purchase buys. */
+    maxDays: number;
+    /** How long one term lasts. */
+    minutes: number;
+    /** The same price as the sales page prints it, e.g. "1.00 USD". */
+    price: string;
+    /** Request header the pass is sent in. */
+    header: string;
+    /** The site's `benefits`, or an empty list. */
+    unlocks: string[];
+    /** Where an x402 client pays: the sales page. */
+    buy: string;
+  };
+  /** How a pass is bought here: CoinPay's hosted checkout (and x402), x402 only, or null while payments are not switched on. */
+  checkout: 'coinpay' | 'x402' | null;
+  /** The sales page as HTML: the offer, the lists and every detail. */
+  how: string;
+}
+
+/** An allowance the site counts itself, stated on the pricing page in place of `freeQuota`. */
+export interface PricingContext {
+  quota?: { requests: number; windowSeconds: number; paths?: string[] } | null;
+}
+
+export interface PricingPageContext {
+  siteName: string;
+  siteUrl: string;
+  /** This page's own address. */
+  pricingUrl: string;
+  /** Where an x402 client pays (the sales page). */
+  buyUrl: string;
+  /** The sales page as HTML. */
+  howUrl: string;
+  /** One term, e.g. "1.00 USD". */
+  price: string;
+  minutes: number;
+  maxDays?: number;
+  /** What `maxDays` terms cost, e.g. "30.00 USD". */
+  maxTotal?: string;
+  header: string;
+  enabled: boolean;
+  free?: Partial<PricingDocument['free']>;
+  benefits?: string[] | null;
+  powerKey?: { shop: string; header: string } | null;
+  /** The Buy form, or null when CoinPay's hosted checkout is not available. */
+  checkout?: { action: string; from?: string; days?: number } | null;
+  /** What the x402 offer is payable in, e.g. "USDC on Base". */
+  methods?: string[];
+}
+
 export interface GatewayOptions {
   /** Canonical origin, no trailing slash. */
   siteUrl: string;
@@ -103,6 +192,14 @@ export interface GatewayOptions {
   openPaths?: string[];
   /** Answer GET /.well-known/x402-verify with the accepted methods, payee and price while selling. Default true. */
   verifyBadge?: boolean;
+  /**
+   * Let the Hono adapter answer GET and HEAD of `pricingPath` with `gateway.pricing()` when the app
+   * itself answers 404 there. An app with its own route is never touched. Default true; `false`
+   * restores the adapter as it was before 0.23.
+   */
+  pricingFallback?: boolean;
+  /** The address the pricing fallback answers, with or without a trailing slash. Default '/pricing'. */
+  pricingPath?: string;
   training?: string[];
   retrieval?: string[];
   /** Who is charged. Default: the training list, substring-matched on the user agent. */
@@ -307,6 +404,15 @@ export interface Gateway {
   ) => Promise<{ token: string; expiresAt: string; days: number; email: string | null; accountId: string | null; ref: string } | null>;
   /** The body of /.well-known/x402-verify, or null when the gateway is not selling. */
   verificationBadge(): VerificationBadge | null;
+  /**
+   * The pricing page: what is free, what a pass costs and how to buy one. HTML for a browser, a
+   * `PricingDocument` for `Accept: application/json` or `?format=json`. GET and HEAD; 405 otherwise.
+   * Cached publicly for five minutes (JSON chosen by Accept alone is `private`, as it shares the page's
+   * address); reads and sets no cookie and spends nothing from any allowance.
+   */
+  pricing: (request: Request, context?: PricingContext) => Promise<Response>;
+  /** Whether an adapter's pricing fallback may answer this request in place of an app 404. */
+  isPricingFallback: (request: Request) => boolean;
 }
 
 export function createGateway(options: GatewayOptions): Gateway;
@@ -411,6 +517,7 @@ export function paymentRequiredHeader(offer: Offer, args?: { url?: string; descr
 export function paymentResponseHeader(args: { transaction?: string | null; network?: string | null; payer?: string | null }): string;
 export function renderNotice(ctx: { siteName: string; siteUrl: string; buyUrl: string; title: string; body: string }): string;
 export function renderPassPage(ctx: { siteName: string; siteUrl: string; buyUrl: string; token: string; expiresAt: string; days: number; header: string; cookie: string; email?: string | null }): string;
+export function renderPricingPage(ctx: PricingPageContext): string;
 export function sessionIdFromWebhook(body: unknown): string | null;
 export function expectedFor(payment: unknown, offer: Offer): { amount: string; resource: string; payTo: string; asset?: string } | null;
 /** The value a proof authorizes, in the token's smallest unit, or null. */
@@ -424,11 +531,13 @@ export function verifyAndSettle(
 ): Promise<{ ok: true; payer: string | null; ref: string | null; txHash: string | null; network: string | null } | { ok: false; reason: string; replay: boolean }>;
 
 /** ./hono */
-export function x402Gateway(gatewayOrOptions: Gateway | GatewayOptions): (c: { req: { raw: Request } }, next: () => Promise<void>) => Promise<Response | undefined>;
+export function x402Gateway(gatewayOrOptions: Gateway | GatewayOptions): (c: { req: { raw: Request }; res?: Response }, next: () => Promise<void>) => Promise<Response | undefined>;
 
 /** ./next */
 export function x402Proxy(gatewayOrOptions: Gateway | GatewayOptions): (request: Request) => Promise<Response | undefined>;
 export function robotsRoute(gateway: Gateway, extra?: RobotsOptions): () => Response;
+/** A Route Handler for `app/pricing/route.ts`: `export const GET = pricingRoute(gateway)`. */
+export function pricingRoute(gateway: Gateway, context?: PricingContext): (request: Request) => Promise<Response>;
 
 export interface MassScrapeState { on: boolean; count: number; threshold: number; windowSeconds: number; since: string | null; until: string | null; peak: number; reported?: number | null }
 
