@@ -35,6 +35,41 @@ table{border-collapse:collapse;margin:.5rem 0;font-size:.95rem}td,th{border-bott
 footer{margin-top:3rem;color:var(--mut);font-size:.85rem}
 `;
 
+/** How long one pass term lasts, in words: 1440 minutes is "one day". */
+const termWords = (minutes) =>
+  minutes === 1440
+    ? 'one day'
+    : minutes % 1440 === 0
+      ? `${minutes / 1440} days`
+      : minutes === 60
+        ? 'one hour'
+        : minutes % 60 === 0
+          ? `${minutes / 60} hours`
+          : `${minutes} minutes`;
+
+/**
+ * The checkout form: one plain POST to the gateway's own checkout route. The
+ * sales page and the pricing page both render it from here, so there is one
+ * form and one endpoint, whichever page the buyer started on.
+ */
+const buyBoxHtml = ({ price, maxDays, days, checkout, term = 'one day' }) => {
+  // The sales page's wording, which calls a term a day. The pricing page hands in the term, so a pass that is not a day is not called one.
+  const day = term === 'one day';
+  return `<section class="buy">
+<h2>${day ? 'Buy a day pass' : 'Buy a pass'}</h2>
+<p>Pay ${esc(price)} ${day ? 'a day' : `for ${esc(term)}`} with any coin CoinPay takes or with PayPal. The pass appears on the next page and works with any HTTP client.</p>
+<form method="post" action="${esc(checkout.action)}">
+<input type="hidden" name="from" value="${esc(checkout.from ?? '')}">
+<label class="mut" for="pass-email">Email for the receipt</label>
+<input id="pass-email" type="email" name="email" required autocomplete="email" placeholder="you@example.com">
+<label class="mut" for="pass-days">${day ? 'Days' : 'How many'}</label>
+<input id="pass-days" type="number" name="days" min="1" max="${esc(String(maxDays))}" value="${esc(String(checkout.days ?? days ?? 1))}">
+<button type="submit">${day ? 'Buy a day pass' : 'Buy a pass'}</button>
+</form>
+<p class="mut">Checkout is hosted by CoinPay. Up to ${day ? `${esc(String(maxDays))} days` : `${esc(String(maxDays))} × ${esc(term)}`} at once.</p>
+</section>`;
+};
+
 /**
  * @param {object} ctx
  * @param {string} ctx.siteName
@@ -119,37 +154,14 @@ export function renderPage(ctx) {
     ? `<h2>Or buy one key for every Profullstack site</h2>
 <p>A <a href="${esc(powerKey.shop)}">Power Key</a> is bought once and opens this site and every other Profullstack property, with no day passes and no limits. Send it as <code>Authorization: Bearer pfs_...</code> or in <code>${esc(powerKey.header)}</code> and this page never answers 402 again.</p>`
     : '';
-  const window =
-    minutes === 1440
-      ? 'one day'
-      : minutes % 1440 === 0
-        ? `${minutes / 1440} days`
-        : minutes === 60
-          ? 'one hour'
-          : minutes % 60 === 0
-            ? `${minutes / 60} hours`
-            : `${minutes} minutes`;
+  const window = termWords(minutes);
   const networks = (offer?.accepts ?? []).map((a) => a.network).join(', ');
 
   /*
    * The button for people. Shown only when CoinPay serves hosted checkout, so
    * a site never offers a payment it cannot take.
    */
-  const buyBox = checkout
-    ? `<section class="buy">
-<h2>Buy a day pass</h2>
-<p>Pay ${esc(price)} a day with any coin CoinPay takes or with PayPal. The pass appears on the next page and works with any HTTP client.</p>
-<form method="post" action="${esc(checkout.action)}">
-<input type="hidden" name="from" value="${esc(checkout.from ?? '')}">
-<label class="mut" for="pass-email">Email for the receipt</label>
-<input id="pass-email" type="email" name="email" required autocomplete="email" placeholder="you@example.com">
-<label class="mut" for="pass-days">Days</label>
-<input id="pass-days" type="number" name="days" min="1" max="${esc(String(maxDays))}" value="${esc(String(checkout.days ?? days ?? 1))}">
-<button type="submit">Buy a day pass</button>
-</form>
-<p class="mut">Checkout is hosted by CoinPay. Up to ${esc(String(maxDays))} days at once.</p>
-</section>`
-    : '';
+  const buyBox = checkout ? buyBoxHtml({ price, maxDays, days, checkout }) : '';
 
   return `<!doctype html>
 <html lang="en">
@@ -292,4 +304,239 @@ curl -H "Authorization: Bearer ${esc(token)}" ${esc(siteUrl)}/
 curl --cookie "${esc(cookie)}=${esc(token)}" ${esc(siteUrl)}/</code></pre>
 <p class="mut">When it runs out, buy another at the same page. Every Profullstack site sells its own pass; a Power Key opens them all.</p>`,
   );
+}
+
+/** A window length in words, for "every …": 60 is "minute", 7200 is "2 hours". */
+const everyWords = (seconds) =>
+  seconds === 1
+    ? 'second'
+    : seconds === 60
+      ? 'minute'
+      : seconds === 3600
+        ? 'hour'
+        : seconds === 86400
+          ? 'day'
+          : seconds % 86400 === 0
+            ? `${seconds / 86400} days`
+            : seconds % 3600 === 0
+              ? `${seconds / 3600} hours`
+              : seconds % 60 === 0
+                ? `${seconds / 60} minutes`
+                : `${seconds} seconds`;
+
+/** "100 requests every minute per address", from one allowance. */
+const allowanceWords = (a, noun = 'request') =>
+  `${esc(String(a.requests))} ${noun}${a.requests === 1 ? '' : 's'} every ${esc(everyWords(a.windowSeconds))} per ${a.per === 'caller' ? 'caller' : 'address'}`;
+
+const pathWords = (paths) => paths.map((p) => `<code>${esc(p)}</code>`).join(', ');
+
+/** The browser strings a site singles out, in words. */
+const SUSPECT_WORDS = {
+  headless: 'a headless browser',
+  stale: 'a browser version years out of date',
+  spoofed: 'a Chrome name without the headers Chrome sends',
+};
+
+/**
+ * The pricing page: what is free, what a pass costs, and how to buy one.
+ *
+ * Served where people and agents look for a price (`/pricing`). Like the sales
+ * page it is plain HTML with no script, and every number on it is handed in by
+ * the gateway from its resolved options: nothing here is typed in twice. It
+ * carries no per-caller state, so one copy can be cached for everyone.
+ *
+ * An allowance is `{ requests, windowSeconds, per, paths }`. `requests: null`
+ * means that kind of caller is not counted, `0` means nothing is free, and a
+ * whole entry that is null means the site has no such rule.
+ *
+ * @param {object} ctx
+ * @param {string} ctx.siteName
+ * @param {string} ctx.siteUrl
+ * @param {string} ctx.pricingUrl       this page's own address
+ * @param {string} ctx.buyUrl           where an x402 client pays (the sales page)
+ * @param {string} ctx.howUrl           the sales page as HTML
+ * @param {string} ctx.price            one term, e.g. "1.00 USD"
+ * @param {number} ctx.minutes          how long one term lasts
+ * @param {number} ctx.maxDays          the most terms one purchase buys
+ * @param {string} [ctx.maxTotal]       what that many terms cost, e.g. "30.00 USD"
+ * @param {string} ctx.header           request header the pass goes in
+ * @param {boolean} ctx.enabled         whether a payment can be taken right now
+ * @param {object} ctx.free             what is free: people, pageLoads, crawlers, suspectBrowsers, welcomeCrawlers, challenge, forgedReferrer, surge
+ * @param {string[]|null} [ctx.benefits]
+ * @param {{shop: string, header: string}|null} [ctx.powerKey]
+ * @param {{action: string, from?: string, days?: number}|null} [ctx.checkout]  the Buy form, when hosted checkout is available
+ * @param {string[]} [ctx.methods]      what the x402 offer is payable in, e.g. "USDC on Base"
+ */
+export function renderPricingPage(ctx) {
+  const {
+    siteName,
+    siteUrl,
+    pricingUrl,
+    buyUrl,
+    howUrl,
+    price,
+    minutes,
+    maxDays = 30,
+    maxTotal = '',
+    header,
+    enabled,
+    free = {},
+    benefits = null,
+    powerKey = null,
+    checkout = null,
+    methods = [],
+  } = ctx;
+
+  const term = termWords(minutes);
+  // "30 days" when a term is a day, otherwise the pass page's own "30 × one hour".
+  const most = maxDays === 1 ? term : minutes === 1440 ? `${maxDays} days` : `${maxDays} × ${term}`;
+
+  const people = free.people ?? { requests: null };
+  const crawlers = free.crawlers ?? { requests: 0 };
+  const lines = [];
+
+  if (people.requests === null) {
+    lines.push(
+      free.pageLoads || free.challenge
+        ? '<strong>People and ordinary programs</strong> read free, within the limits below.'
+        : '<strong>People and ordinary programs</strong> read free. The gateway that serves this page sets no request limit for them.',
+    );
+  } else if (people.paths) {
+    lines.push(
+      `<strong>People and ordinary programs:</strong> ${allowanceWords(people)} are free on ${pathWords(people.paths)}, no key and no account. Other paths are not counted.`,
+    );
+  } else {
+    lines.push(`<strong>People and ordinary programs:</strong> ${allowanceWords(people)} are free, no key and no account.`);
+  }
+
+  if (free.pageLoads) {
+    lines.push(
+      free.pageLoads.paths
+        ? `<strong>Heavy reading:</strong> past ${allowanceWords(free.pageLoads)} to ${pathWords(free.pageLoads.paths)}, reading takes a pass.`
+        : `<strong>Heavy reading:</strong> past ${allowanceWords(free.pageLoads, 'page load')}, reading takes a pass. The homepage is not counted.`,
+    );
+  }
+
+  if (free.challenge) {
+    lines.push(
+      `<strong>Pages read in a browser:</strong> on ${pathWords(free.challenge.paths)}${free.challenge.some ? ' (some requests only)' : ''}, a browser runs a one-line script check before it reads. A program that is not a welcome crawler needs a pass there.`,
+    );
+  }
+
+  const welcomed = free.welcomeCrawlers?.kinds ?? [];
+  if (welcomed.length) {
+    const who = [welcomed.includes('search') ? 'search engines' : null, welcomed.includes('retrieval') ? 'the retrieval crawlers behind AI answers' : null]
+      .filter(Boolean)
+      .join(' and ');
+    lines.push(`<strong>Welcome crawlers:</strong> ${who} that this site welcomes read free and are not counted.`);
+  }
+
+  const first = 'need a pass from the first request';
+  // An impostor is charged with the crawlers the lists name, allowance and all.
+  const impostors = crawlers.impostors ? " A request wearing a search engine's name from an address that is not that engine's is treated the same way." : '';
+  if (!crawlers.requests) {
+    lines.push(`<strong>Training crawlers and scrapers</strong> on this site's charged list have no free allowance: they ${first}.${impostors}`);
+  } else if (crawlers.paths) {
+    lines.push(
+      `<strong>Training crawlers and scrapers</strong> on this site's charged list: ${allowanceWords(crawlers)} are free on ${pathWords(crawlers.paths)}, then they need a pass. On other paths they ${first}.${impostors}`,
+    );
+  } else {
+    lines.push(`<strong>Training crawlers and scrapers</strong> on this site's charged list: ${allowanceWords(crawlers)} are free, then they need a pass.${impostors}`);
+  }
+
+  const suspect = free.suspectBrowsers;
+  if (suspect) {
+    const kinds = (suspect.kinds ?? []).map((k) => SUSPECT_WORDS[k]).filter(Boolean);
+    const who = `<strong>Programs wearing a browser name they cannot back up</strong>${kinds.length ? ` (${kinds.join(', ')})` : ''}`;
+    if (!suspect.requests) lines.push(`${who} ${first}.`);
+    else if (suspect.paths) lines.push(`${who}: ${allowanceWords(suspect)} are free on ${pathWords(suspect.paths)}, then they need a pass. On other paths they ${first}.`);
+    else lines.push(`${who}: ${allowanceWords(suspect)} are free, then they need a pass.`);
+  }
+
+  if (free.forgedReferrer) {
+    lines.push(`<strong>Requests with forged browser headers</strong> ${first}.`);
+  }
+
+  const surge =
+    free.surge === 'check'
+      ? 'While the whole site is being scraped in bulk, a page load without a pass is asked for a short browser check or a pass. '
+      : free.surge === 'pass'
+        ? 'While the whole site is being scraped in bulk, a page opened directly, not from a link, is asked for a pass. '
+        : '';
+
+  const unlocks = benefits && benefits.length ? `<p>What a pass gets you:</p>\n<ul>\n${benefits.map((b) => `  <li>${esc(b)}</li>`).join('\n')}\n</ul>` : '';
+
+  /*
+   * One of three, never a dead button: the same checkout form the sales page
+   * shows, the x402 route when there is no hosted checkout, or the plain fact
+   * that nothing can be bought yet.
+   */
+  const buy = !enabled
+    ? '<p><strong>Payments are not switched on here yet.</strong> A pass cannot be bought until the operator sets a CoinPay key and a payout address.</p>'
+    : checkout
+      ? buyBoxHtml({ price, maxDays, days: 1, checkout, term })
+      : '<p>There is no checkout button on this site. A pass is bought over x402 by any HTTP client: the steps are under <a href="#programs">For programs</a>.</p>';
+
+  const powerKeyNote = powerKey
+    ? `<h2>Or buy one key for every Profullstack site</h2>
+<p>A <a href="${esc(powerKey.shop)}">Power Key</a> is bought once and opens this site and every other Profullstack property, with no day passes and no limits. Send it as <code>Authorization: Bearer pfs_...</code> or in <code>${esc(powerKey.header)}</code>.</p>`
+    : '';
+
+  const payable = methods.length ? methods.map(esc).join(', ') : 'USDC on Base, Polygon or Ethereum';
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="What is free on ${esc(siteName)} and what a pass costs: ${esc(price)} for ${esc(term)}, paid as you go.">
+<link rel="canonical" href="${esc(pricingUrl)}">
+<link rel="alternate" type="application/json" href="${esc(pricingUrl)}?format=json">
+<title>Pricing · ${esc(siteName)}</title>
+<style>${CSS}</style>
+</head>
+<body>
+<main>
+<h1>Pricing</h1>
+<p class="mut">Reading <a href="${esc(siteUrl)}">${esc(siteName)}</a> is free up to the allowance below. Past it you pay as you go: ${esc(price)} buys a pass for ${esc(term)}.</p>
+
+<h2>Free</h2>
+<ul>
+${lines.map((l) => `  <li>${l}</li>`).join('\n')}
+</ul>
+<p class="mut">${surge}When an allowance runs out, the answer is <code>402 Payment Required</code> with the offer for a pass. These are the limits of the gateway that serves this page; a site may keep others of its own.</p>
+
+<h2>Pay as you go</h2>
+<div class="price">${esc(price)} <span class="mut" style="font-size:1rem;font-weight:400">for ${esc(term)} of requests</span></div>
+<p>One purchase buys up to ${esc(most)}${maxTotal && maxDays > 1 ? ` (${esc(maxTotal)})` : ''}. A pass ends when its time is up and nothing renews it: when it runs out, buy another.</p>
+<p>With a pass, none of the allowances above is counted and no request is answered with a price until it expires. A pass is for ${esc(siteName)}. Send it in <code>${esc(header)}</code> (or <code>Authorization: Bearer</code>) on every request.</p>
+${unlocks}
+${buy}
+${powerKeyNote}
+
+<h2 id="programs">For programs</h2>
+<p>This page as JSON: <code>curl -H "Accept: application/json" ${esc(pricingUrl)}</code></p>
+${enabled ? '' : '<p><strong>Payments are not switched on here yet</strong>, so the offer is empty for now. Once they are, a program pays like this:</p>\n'}<ol>
+  <li>A request past the allowance answers <code>402 Payment Required</code> with the x402 offer in a <code>PAYMENT-REQUIRED</code> header (base64 JSON). <code>${esc(buyUrl)}</code>, fetched with <code>Accept: application/json</code>, also returns it as the body, payable in ${payable}.</li>
+  <li>Sign the payment and retry with the proof in a <code>PAYMENT-SIGNATURE</code> (or <code>X-PAYMENT</code>) header. The response is a JSON receipt carrying a pass, with the settlement in <code>PAYMENT-RESPONSE</code>.</li>
+  <li>Send the pass in <code>${esc(header)}</code> (or <code>Authorization: Bearer</code>) on every request until it expires.${maxDays > 1 ? ` Pay a whole multiple of the price for a longer pass, up to ${esc(most)}.` : ''} When it expires, buy another.</li>
+</ol>
+<p>Or pay with the CoinPay CLI. Settlement is by CoinPay: the buyer's USDC goes straight to the site's wallet and CoinPay's relayer pays the gas, so you need USDC and nothing else.</p>
+<pre><code>npm install -g @profullstack/coinpay
+coinpay x402 pay ${esc(buyUrl)} --output pass.json${
+    maxDays > 1
+      ? `
+# or the most one purchase buys:
+coinpay x402 pay "${esc(buyUrl)}?days=${esc(String(maxDays))}" --output pass.json`
+      : ''
+  }
+PASS=$(node -p "require('./pass.json').pass")
+curl -H "${esc(header)}: $PASS" ${esc(siteUrl)}/</code></pre>
+<p class="mut">The offer verbatim, the crawlers that pay and every detail are on <a href="${esc(howUrl)}">the pass page</a>.</p>
+
+<footer>Served by @profullstack/x402-gateway.</footer>
+</main>
+</body>
+</html>
+`;
 }
