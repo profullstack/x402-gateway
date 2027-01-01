@@ -111,6 +111,54 @@ export function inCidrs(ip, compiled) {
 const int4 = (n) => [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
 
 /**
+ * Compile a long IPv4 list (thousands of ranges, as `chargeHosting` carries)
+ * into sorted, merged [start, end] pairs for a binary search. `inCidrs` walks
+ * every entry, which is fine for ten ranges and not for twelve thousand on
+ * every request. IPv6 entries and unreadable ones are dropped.
+ */
+export function compileRanges(list = []) {
+  const pairs = [];
+  for (const c of list) {
+    const m = parseCidr(c);
+    if (!m || m.v6) continue;
+    pairs.push([m.base, (m.base | (~m.mask >>> 0)) >>> 0]);
+  }
+  pairs.sort((a, b) => a[0] - b[0]);
+  const starts = [];
+  const ends = [];
+  for (const [s, e] of pairs) {
+    const last = ends.length - 1;
+    if (last >= 0 && s <= ends[last] + 1) ends[last] = Math.max(ends[last], e);
+    else {
+      starts.push(s);
+      ends.push(e);
+    }
+  }
+  return { starts: Uint32Array.from(starts), ends: Uint32Array.from(ends) };
+}
+
+/** Whether an IPv4 address (or an IPv4-mapped IPv6 one) falls inside compiled ranges. */
+export function inRanges(ip, compiled) {
+  let s = String(ip ?? '').trim();
+  if (s.includes(':')) {
+    const n = ipv6ToBig(s);
+    if (n === null || n >> 32n !== 0xffffn) return false;
+    s = int4(Number(n & 0xffffffffn));
+  }
+  const n = ipv4ToInt(s);
+  if (n === null || !compiled?.starts?.length) return false;
+  let lo = 0;
+  let hi = compiled.starts.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (compiled.starts[mid] > n) hi = mid - 1;
+    else if (compiled.ends[mid] < n) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
+/**
  * The caller's address, as the edge reported it.
  *
  * `x-forwarded-for` is a list the client can seed, and a denylist read from

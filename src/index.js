@@ -1,6 +1,7 @@
 import { HEADER as POWER_KEY_HEADER, isPowerKey, keyFrom, PROFULLSTACK_KEYS, SHOP_URL, verifyKey } from '@profullstack/keys';
 import { HEADLESS_AGENTS, isTrainingAgent, RETRIEVAL_AGENTS, SCRAPER_AGENTS, TRAINING_AGENTS, VERIFIED_RETRIEVAL, WELCOME_CRAWLERS } from './agents.js';
-import { clientIp, compileCidrs, impostorCrawler, inCidrs, isSpoofedBrowser, isStaleBrowser, welcomeCrawler } from './edge.js';
+import { clientIp, compileCidrs, compileRanges, impostorCrawler, inCidrs, inRanges, isSpoofedBrowser, isStaleBrowser, welcomeCrawler } from './edge.js';
+import { HOSTING_RANGES } from './hosting.js';
 import { memoryQuotaStore, meters, normaliseQuota, quotaHeaders, spend } from './quota.js';
 import { challengePage, challengeToken, cookieValue, passedChallenge, stylesheetResponse } from './challenge.js';
 import { checkoutClient, isEmail, isSessionId, sessionIdFromWebhook, sessionState } from './checkout.js';
@@ -43,9 +44,11 @@ export {
 export {
   clientIp,
   compileCidrs,
+  compileRanges,
   currentMajor,
   impostorCrawler,
   inCidrs,
+  inRanges,
   isSpoofedBrowser,
   isStaleBrowser,
   parseCidr,
@@ -68,6 +71,7 @@ export { robotsTxt } from './robots.js';
 export { createPaidOperation, memoryOperationStore, sqlOperationStore } from './operation.js';
 export { buildVerificationBadge, verificationBadgeHandler, VERIFY_PATH } from './verify-badge.js';
 export { botHitReporter, massCounter } from './mass.js';
+export { HOSTING_FETCHED, HOSTING_NETWORKS, HOSTING_RANGES } from './hosting.js';
 export { canonicalAccount, memoryClaims, newOrderId, orderRepresentative, settleNano } from './nano.js';
 export {
   buildOffer,
@@ -208,6 +212,8 @@ const APP_API_SEGMENTS = new Set(['auth', 'oauth', 'callback', 'login', 'logout'
  * @param {{paths: string[], requests?: number, windowSeconds?: number, holdSeconds?: number, perAddress?: {requests: number, windowSeconds?: number}|false, report?: {url?: string, token?: string, site?: string, bucket?: string, everySeconds?: number}, onChange?: (state: object) => void}|false} [options.massScrape]  when anonymous reads of these paths, summed over every address, pass `requests` per `windowSeconds` (default 60 a minute), every read there without a pass is answered 402 with the x402 offer until the rate has stayed under for `holdSeconds` (default 1800); with `perAddress` (default 60 an hour) one address reading past it pays too. Passes, Power Keys, `exempt`, `authenticate` and welcome crawlers are untouched. With `report`, the refused requests are posted to CrawlProof as bot hits (bucket `bot:swarm`) once a minute. On by default (`false` turns it off); with no `paths` it counts every page load but the homepage. `report` defaults to the siteUrl hostname with no token; `report: false` stops it
  * @param {boolean} [options.forgedReferrer=true]  answer 402 to a page load with `Sec-Fetch-Site: none` and a Referer naming this site (browsers never send both); passes, Power Keys, `exempt`, `authenticate`, app paths, open paths and welcome crawlers are untouched. Counted to CrawlProof as `bot:forged_referer` when massScrape reports
  * @param {boolean|{requests?: number, windowSeconds?: number, holdSeconds?: number, knownSeconds?: number, paths?: string[]}} [options.coldDirect]  sell to a swarm slow enough to stay under `massScrape` that solves the challenge on every page: when page loads nobody started from a page (`Sec-Fetch-Site: none`: a typed address, a bookmark, a new window) from addresses that have never followed a link inside this site, summed over every address, pass `requests` per `windowSeconds` (default 20 in 300 s), every such load is answered 402 with the x402 offer, a challenge proof notwithstanding, until the rate has stayed under for `holdSeconds` (default 1800). The homepage, links from search engines and other sites, in-site navigation, passes, Power Keys, `authenticate`, app paths, open paths and welcome crawlers are untouched; an address that followed a link inside the site in the last `knownSeconds` (default 86400) is never judged. Off by default; `true` takes the defaults. Counted to CrawlProof as `bot:swarm` when massScrape reports
+ * @param {boolean|string[]|{ranges?: string[], extra?: string[]}} [options.chargeHosting]  sell a pass to any GET or HEAD whose user agent claims a browser (`Mozilla/`) and whose address is in a cloud or hosting network (HOSTING_RANGES: Tencent, Huawei, Alibaba, ByteDance, AWS, Google Cloud, Oracle, DigitalOcean, Vultr, Linode and a few proxy hosts; consumer VPN networks left out). People do not browse from data centres; a swarm of real Chrome that solves every challenge does. `true` takes the bundled list, an array replaces it, `{extra}` adds to it. Passes, Power Keys, `authenticate`, trusted crawlers, welcome crawlers (verified by address first), app paths and open paths are untouched. Off by default. Counted to CrawlProof as `bot:hosting` when massScrape reports
+ * @param {Array<{userAgent: string, cidrs: string[]}>} [options.trustedCrawlers]  the site owner's own crawlers: a request whose user agent contains `userAgent` AND whose address is in `cidrs` reads free, unmetered and uncounted by every gate here. Both must match, so the string alone buys nothing
  * @param {string[]|false} [options.appPaths]       extra sign-in, account and payment paths never charged, added to APP_PATHS; `false` charges them like any page
  * @param {string} [options.secret]                pass signing secret; defaults to the CoinPay key
  * @param {Record<string,string>|false} [options.powerKeys]  kid -> public key of the Power Keys honoured as a pass; defaults to Profullstack's, `false` switches it off
@@ -247,6 +253,20 @@ export function createGateway(options = {}) {
   const cold = o.coldDirect ? massCounter(o.coldDirect) : null;
   const coldKnown = new Map();
   const coldReport = cold && o.massScrape?.report ? botHitReporter(o.massScrape.report, o.fetch) : null;
+
+  // Browsers from data centres (0.25): refusals go to CrawlProof in their own bucket.
+  const hostingReport =
+    o.chargeHosting && o.massScrape?.report ? botHitReporter({ ...o.massScrape.report, bucket: 'bot:hosting' }, o.fetch) : null;
+  let hostingRefused = 0;
+
+  /** The site owner's own crawler: its name AND its address, never the name alone. */
+  const isTrusted = (request) => {
+    if (!o.trustedCrawlers.length) return false;
+    const ua = (request.headers.get('user-agent') ?? '').toLowerCase();
+    if (!ua) return false;
+    const ip = clientIp(request);
+    return o.trustedCrawlers.some((t) => ua.includes(t.userAgent) && inCidrs(ip, t.cidrs));
+  };
 
   const money = (cents) => `${(cents / 100).toFixed(2)} ${o.currency}`;
   const price = money(o.priceCents);
@@ -610,6 +630,7 @@ export function createGateway(options = {}) {
    * believed on its name alone.
    */
   const isWelcome = (request) => {
+    if (isTrusted(request)) return true;
     if (welcomeCrawler(request, o.welcome)) return true;
     if (welcomeCrawler(request, o.verifiedRetrieval)) return true;
     const ua = (request.headers.get('user-agent') ?? '').toLowerCase();
@@ -1276,6 +1297,31 @@ export function createGateway(options = {}) {
     return !hasProof(request);
   }
 
+  /**
+   * Browsers from data centres (0.25). p0dcasters.com 2027-01-01: 392k Chrome
+   * page loads in 19 hours, 98% of them from 5,889 Tencent Cloud and Huawei
+   * Cloud addresses, a few pages an hour each, every one with the challenge
+   * solved and a fresh profile. Under every per-address limit, proven to the
+   * surge gate, indistinguishable from a person by anything it sends. What it
+   * cannot change cheaply is where it runs: people do not read podcast pages
+   * from a cloud VM. A declared crawler is not judged here (the lists and the
+   * address-verified welcome do that), only a client claiming to be a browser.
+   */
+  async function hostingGate(request, path) {
+    if (request.method !== 'GET' && request.method !== 'HEAD') return null;
+    const ua = request.headers.get('user-agent') ?? '';
+    if (!ua.startsWith('Mozilla/')) return null;
+    if (!inRanges(clientIp(request), o.chargeHosting)) return null;
+    if (o.appPaths && isAppPath(path, o.appPaths)) return null;
+    if (isOpen(path)) return null;
+    if (await honours(passFrom(request))) return null;
+    if ((await authenticated(request)) === true) return null;
+    if (isWelcome(request)) return null;
+    hostingRefused += 1;
+    hostingReport?.count(path);
+    return sell(request);
+  }
+
   /** The mass-scrape gate: a 402 when it is on (or this address reads too much), else null. */
   async function massGate(request, path) {
     if (request.method !== 'GET' && request.method !== 'HEAD') return null;
@@ -1446,6 +1492,8 @@ export function createGateway(options = {}) {
     if (hasProof(request) && !(o.appPaths && isAppPath(path, o.appPaths)) && !(await honours(passFrom(request)))) {
       return sell(request);
     }
+    // The site's own crawler is not the swarm, and is neither charged nor counted.
+    if (isTrusted(request)) return null;
     // The challenge stylesheet answers everyone: fetching it is the test.
     if (o.challenge?.cssPath && secret && path.startsWith(o.challenge.cssPath)) {
       return stylesheetResponse(request, { secret, cookie: o.challenge.cookie, ip: clientIp(request), cssPath: o.challenge.cssPath });
@@ -1468,6 +1516,10 @@ export function createGateway(options = {}) {
     }
     if (mass) {
       const answer = await massGate(request, path);
+      if (answer) return answer;
+    }
+    if (o.chargeHosting) {
+      const answer = await hostingGate(request, path);
       if (answer) return answer;
     }
     /*
@@ -1645,9 +1697,13 @@ export function createGateway(options = {}) {
     massScrapeState: () => (mass ? { ...mass.state(), reported: massReport?.sent() ?? null } : null),
     /** The cold-direct gate's counter, and how many addresses it knows as readers. Null when off. */
     coldDirectState: () => (cold ? { ...cold.state(), known: coldKnown.size, reported: coldReport?.sent() ?? null } : null),
+    /** Browsers from data centres sold a pass since start, and how many were reported. Null when off. */
+    hostingState: () => (o.chargeHosting ? { ranges: o.chargeHosting.starts.length, refused: hostingRefused, reported: hostingReport?.sent() ?? null } : null),
+    /** Whether a request is one of the site's own trusted crawlers (name and address both). */
+    isTrusted,
     /** Post any counted bot hits now (tests, shutdown). */
     flushBotHits: () =>
-      Promise.all([massReport?.flush() ?? null, forgedReport?.flush() ?? null, coldReport?.flush() ?? null]).then((sent) =>
+      Promise.all([massReport?.flush() ?? null, forgedReport?.flush() ?? null, coldReport?.flush() ?? null, hostingReport?.flush() ?? null]).then((sent) =>
         sent.every((x) => x === null) ? null : sent.every((x) => Boolean(x ?? true)),
       ),
     /**
@@ -1890,6 +1946,10 @@ function normalise(options) {
     massScrape: normaliseMass(options.massScrape, siteUrl),
     forgedReferrer: options.forgedReferrer !== false,
     coldDirect: normaliseCold(options.coldDirect),
+    chargeHosting: normaliseHosting(options.chargeHosting),
+    trustedCrawlers: (Array.isArray(options.trustedCrawlers) ? options.trustedCrawlers : [])
+      .filter((t) => t && typeof t.userAgent === 'string' && t.userAgent && Array.isArray(t.cidrs) && t.cidrs.length)
+      .map((t) => ({ userAgent: t.userAgent.toLowerCase(), cidrs: compileCidrs(t.cidrs) })),
     welcome: options.welcome === false ? null : (options.welcome ?? WELCOME_CRAWLERS),
     verifiedRetrieval: options.verifiedRetrieval === false ? null : (options.verifiedRetrieval ?? VERIFIED_RETRIEVAL),
     retrieval: options.retrieval ?? RETRIEVAL_AGENTS,
@@ -1926,6 +1986,15 @@ function normaliseBotQuota(input) {
 function normalisePricingPath(input) {
   if (typeof input !== 'string' || !input.startsWith('/') || input.startsWith('//')) return '/pricing';
   return input.replace(/\/+$/, '') || '/pricing';
+}
+
+/** Off unless asked for. `true`: the bundled list; an array replaces it; `{ranges, extra}` replaces and/or adds. */
+function normaliseHosting(input) {
+  if (!input) return null;
+  if (Array.isArray(input)) return compileRanges(input);
+  const config = typeof input === 'object' ? input : {};
+  const base = Array.isArray(config.ranges) ? config.ranges : HOSTING_RANGES;
+  return compileRanges([...base, ...(Array.isArray(config.extra) ? config.extra : [])]);
 }
 
 /** Off unless asked for: `true` for the defaults, or an object. */
