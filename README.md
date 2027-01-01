@@ -108,6 +108,7 @@ export const GET = robotsRoute(gateway, { disallow: ['/login', '/api/'] });
 | `page` | built in | `(ctx) => html` |
 | `contact` | | mailto: or URL for bulk deals |
 | `onSale` | | `({ payer, ref, token, expiresAt, userAgent, priceCents, days, totalCents, currency, property, resourcePath, ipHash, source, ... }) => …`, for accounting. `source` is `'x402'` or `'checkout'` (which adds `email`, `accountId`, `checkoutSessionId`); a checkout sale can be reported by both the return page and the webhook, so dedupe on `ref` |
+| `onEvent` | | `(event) => …`, since 0.24: lifecycle reports (`challenge`, `proof`, `verified`, `failed`, `unavailable`, `pending`, `pass_use`, `free_use`, `recovered`). Never awaited; a throw is ignored. See the changelog for `recovered` |
 | `property` | the siteUrl hostname | the site a sale is recorded for, sent to CoinPay with every settle. A function `(request) => string` reads it per request, e.g. from `Host` |
 | `ipSalt` | the pass secret | key for the address hash recorded with a sale (the address itself is never sent) |
 | `checkout` | on, with `coinpay.apiKey` | the human "Buy a day pass" button: `{ apiKey?, baseUrl?, account?: (request) => userId, expiresInMinutes? }`. `false` hides it. Shown only while CoinPay answers `/api/checkout/sessions` |
@@ -251,6 +252,24 @@ gateway.massScrapeState(); // { on, count, threshold, since, until, peak, report
 The offer is x402 v2 in CoinPay's dialect (and in the spec's `PAYMENT-REQUIRED` header): USDC under the `exact` scheme on Base, Polygon or Ethereum, EIP-3009 `transferWithAuthorization`. The buyer signs, the gateway sends the proof to CoinPay's `/api/x402/verify` and `/api/x402/settle`, and CoinPay's relayer broadcasts the transfer, paying the gas. The USDC goes straight to `payTo`.
 
 A pass is `cp_<payload>.<hmac>`: its own expiry and the payment's nonce, signed with HMAC-SHA256. Verifying one is a hash, not a query. A proof is single-use; retrying with the same proof returns a pass bounded by the proof's own validity window, so a lost response is not a lost dollar and a replayed header is not a free day.
+
+## Selling one call instead of a day
+
+```js
+import { createPaidOperation, sqlOperationStore } from '@profullstack/x402-gateway';
+
+const store = sqlOperationStore((text, params) => pool.query(text, params).then((r) => r.rows));
+// run store.schema once, as a migration
+
+const exportRows = createPaidOperation({
+  siteUrl: 'https://your-site.com', tenant: 'your-site', sku: 'bulk_export', priceCents: 25,
+  coinpay: { apiKey: process.env.COINPAY_X402_KEY }, payTo: process.env.CRAWL_PAY_TO, store,
+  run: async (request, { orderId }) => buildExport(await request.json(), orderId),
+});
+app.post('/api/paid/export', (c) => exportRows.handle(c.req.raw));
+```
+
+Keep the route out of the gateway's own sale (`appPaths`), or the proof is read as a pass purchase first. `run` may be called again with the same `orderId` after a crash, so make it safe to repeat.
 
 ## The x402 v2 headers
 

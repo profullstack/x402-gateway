@@ -304,20 +304,7 @@ export const validBeforeOf = (payment) => {
  * proof's own validity window so the same header cannot buy hour after hour.
  */
 export async function verifyAndSettle(payment, expected, { apiKey, baseUrl, fetch: f = globalThis.fetch, metadata = null }) {
-  const call = async (path, body) => {
-    const res = await f(`${baseUrl}${path}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-api-key': apiKey },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(20000),
-    });
-    const text = await res.text();
-    let json = {};
-    try {
-      json = JSON.parse(text);
-    } catch {}
-    return { status: res.status, json };
-  };
+  const call = (path, body) => callCoinPay(f, `${baseUrl}${path}`, apiKey, body);
 
   /*
    * A block cannot name the resource it bought, so for Nano the gateway names
@@ -328,6 +315,8 @@ export async function verifyAndSettle(payment, expected, { apiKey, baseUrl, fetc
     payment = { ...payment, payload: { ...payment.payload, resource: expected.resource } };
   }
   const v = await call('/api/x402/verify', { payment, expected });
+  // Verifying moves no money, so an outage here costs the buyer nothing but a retry.
+  if (v.down) return { ok: false, unavailable: true, reason: 'The payment service did not answer.', replay: false };
   if (!v.json?.valid) {
     const reason = String(v.json?.error ?? v.json?.reason ?? `verify failed (${v.status})`);
     return { ok: false, reason, replay: /already used|replay/i.test(reason) };
@@ -341,6 +330,12 @@ export async function verifyAndSettle(payment, expected, { apiKey, baseUrl, fetc
    */
   const settleBody = metadata ? { payment, metadata: { ...metadata, ...(payer ? { payer } : {}) } } : { payment };
   const s = await call('/api/x402/settle', settleBody);
+  /*
+   * No answer, or an answer that says something broke, is not "no". CoinPay may
+   * have broadcast the transfer before it failed to tell us. The buyer must not
+   * be asked to pay again until the authorization it signed can no longer move.
+   */
+  if (s.down) return { ok: false, pending: true, reason: 'The payment was sent for settlement and no answer came back.', replay: false, payer };
   if (!s.json?.settled) {
     const reason = String(s.json?.error ?? `settle failed (${s.status})`);
     return { ok: false, reason, replay: /already settled|already being settled/i.test(reason) };
@@ -348,18 +343,39 @@ export async function verifyAndSettle(payment, expected, { apiKey, baseUrl, fetc
   return { ok: true, payer, ref: s.json.txHash ?? nonceOf(payment), txHash: s.json.txHash ?? null, network: s.json.network ?? payment?.network ?? null };
 }
 
-/** Whether the proof has already been paid, when a settle is asked about twice. */
-export async function settleAgain(payment, { apiKey, baseUrl, fetch: f = globalThis.fetch }) {
-  const res = await f(`${baseUrl}/api/x402/settle`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-api-key': apiKey },
-    body: JSON.stringify({ payment }),
-    signal: AbortSignal.timeout(20000),
-  });
+/** One POST to CoinPay. `down` is true when it gave no usable verdict: no answer, or a 5xx. */
+async function callCoinPay(f, url, apiKey, body) {
+  let res;
+  let text;
+  try {
+    res = await f(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': apiKey },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(20000),
+    });
+    text = await res.text();
+  } catch {
+    return { status: 0, json: {}, down: true };
+  }
   let json = {};
   try {
-    json = JSON.parse(await res.text());
+    json = JSON.parse(text) ?? {};
   } catch {}
-  const reason = String(json?.error ?? '');
-  return Boolean(json?.settled) || /already settled/i.test(reason);
+  return { status: res.status, json, down: res.status >= 500 };
+}
+
+/**
+ * What became of a proof CoinPay has already seen: `{ state, txHash }`.
+ * `settled` the money moved; `pending` nobody can say yet; `no` it did not.
+ */
+export async function settlementState(payment, { apiKey, baseUrl, fetch: f = globalThis.fetch }) {
+  const s = await callCoinPay(f, `${baseUrl}/api/x402/settle`, apiKey, { payment });
+  const reason = String(s.json?.error ?? '');
+  const txHash = s.json?.txHash ?? null;
+  if (s.json?.settled || /already settled(?! another)/i.test(reason)) return { state: 'settled', txHash };
+  // `settlement_failed` is CoinPay's word for "the broadcast threw", which a slow
+  // chain causes too. The transfer can still land while the authorization is live.
+  if (s.down || /already being settled|pending_confirmation|settlement_failed/i.test(reason)) return { state: 'pending', txHash, reason };
+  return { state: 'no', txHash, reason };
 }

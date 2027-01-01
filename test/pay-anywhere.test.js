@@ -99,7 +99,7 @@ describe('a payment is settled wherever it arrives', () => {
       fetch: async (url) =>
         new URL(url).pathname.endsWith('/verify')
           ? new Response(JSON.stringify({ valid: true }), { status: 200 })
-          : new Response(JSON.stringify({ settled: false, error: 'relayer out of gas' }), { status: 500 }),
+          : new Response(JSON.stringify({ settled: false, error: 'Authorization does not match the verified payment' }), { status: 400 }),
     });
     const res = await gateway.handle(get('/topics/x', { 'x-payment': proof('0xpa6') }));
     assert.equal(res.status, 402);
