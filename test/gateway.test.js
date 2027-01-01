@@ -456,10 +456,10 @@ describe('the gate', () => {
     assert.match((await res.json()).error, /Signature/);
   });
   it('refuses when settlement fails, so an unsettled proof buys nothing', async () => {
-    const { gateway } = gatewayFor({}, { '/api/x402/settle': { settled: false, error: 'relayer out of gas', status: 500 } });
+    const { gateway } = gatewayFor({}, { '/api/x402/settle': { settled: false, error: 'This payment is outside the authority granted to this agent wallet', status: 403 } });
     const res = await gateway.handle(req('/events/1', { headers: { 'x-payment': proof() } }));
     assert.equal(res.status, 402);
-    assert.match((await res.json()).error, /relayer/);
+    assert.match((await res.json()).error, /outside the authority/);
   });
   it('refuses garbage proofs and proofs for networks it did not offer', async () => {
     const { gateway, cp } = gatewayFor();

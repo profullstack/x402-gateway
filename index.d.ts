@@ -1,7 +1,54 @@
 /** A Fetch-API request handler that answers, or returns null to let the request through. */
 export type Handle = (request: Request) => Promise<Response | null>;
 
+export interface GatewayEvent {
+  type: 'challenge' | 'proof' | 'verified' | 'failed' | 'unavailable' | 'pending' | 'pass_use' | 'free_use' | 'recovered' | 'fulfilled' | 'refund_due';
+  userAgent?: string;
+  network?: string | null;
+  /** The same for one caller all UTC day, so retries count once. Keyed: it does not identify anyone. */
+  quoteId?: string | null;
+  sku?: string;
+  ref?: string | null;
+  sale?: Sale;
+  fulfillmentId?: string;
+}
+
+/** One paid order for a priced operation. */
+export interface OperationOrder {
+  key: string; id: string; tenant: string; sku: string; digest: string; network: string; asset: string | null; amount: string; priceCents: number;
+  state: 'settling' | 'paid' | 'delivered' | 'refund_due'; attempts: number; lease: string; leaseUntil: number; result: string | null; txHash: string | null;
+}
+export interface OperationStore {
+  claim(order: OperationOrder): Promise<{ order: OperationOrder; created: boolean }>;
+  get(key: string): Promise<OperationOrder | null>;
+  lease(key: string, lease: string, now: number, until: number): Promise<OperationOrder | null>;
+  update(key: string, lease: string, patch: Partial<OperationOrder>): Promise<OperationOrder | null>;
+  drop(key: string, lease: string): Promise<void>;
+  schema?: string;
+}
+export interface PaidOperationOptions {
+  siteUrl: string; tenant: string; sku: string; priceCents: number; payTo: string; store: OperationStore;
+  coinpay: { apiKey?: string; baseUrl?: string };
+  run: (request: Request, context: { orderId: string; attempt: number }) => unknown | Promise<unknown>;
+  description?: string; unit?: string; leaseSeconds?: number; maxAttempts?: number; maxBodyBytes?: number; maxTimeoutSeconds?: number;
+  fetch?: typeof fetch; now?: () => number;
+  onSale?: (sale: Record<string, unknown>) => void | Promise<void>;
+  onEvent?: (event: GatewayEvent) => void | Promise<void>;
+}
+/** One priced call, paid over x402, run once per payment. See src/operation.js. */
+export function createPaidOperation(options: PaidOperationOptions): { handle(request: Request): Promise<Response>; offer(path: string): unknown; sku: string; priceCents: number };
+export function memoryOperationStore(): OperationStore;
+export function sqlOperationStore(query: (text: string, params: unknown[]) => Promise<any[]>, options?: { table?: string }): OperationStore & { schema: string };
+export function settlementState(payment: unknown, coinpay: { apiKey: string; baseUrl: string; fetch?: typeof fetch }): Promise<{ state: 'settled' | 'pending' | 'no'; txHash: string | null; reason?: string }>;
+
 export interface Sale {
+  /** What was paid, in the token's smallest unit, and how many decimals that has. */
+  atomicAmount?: string | null;
+  decimals?: number | null;
+  asset?: string | null;
+  quoteId?: string | null;
+  /** An opaque code the buyer sent in `x-referral-code` or `?referral=`. */
+  referralCode?: string | null;
   payer: string | null;
   ref: string | null;
   token: string;
@@ -250,6 +297,13 @@ export interface GatewayOptions {
   contact?: string;
   /** Awaited before the buyer's receipt is sent, and its errors are swallowed: a sale is recorded, and a recording failure never costs the buyer the pass. */
   onSale?: (sale: Sale) => void | Promise<void>;
+  /**
+   * Lifecycle reports: never awaited, and a throw is ignored. `challenge` (a 402 with
+   * an offer), `proof`, `verified`, `failed`, `unavailable`, `pending`, `pass_use`,
+   * `free_use` (inside `botQuota`), and `recovered` (a sale whose first settlement
+   * answer was lost; `sale` is what onSale would have had, so dedupe on `sale.ref`).
+   */
+  onEvent?: (event: GatewayEvent) => void | Promise<void>;
   /** The site a sale is recorded for; defaults to the siteUrl hostname. A function reads it per request (e.g. from Host). */
   property?: string | ((request: Request) => string | null | undefined);
   /** Key for the recorded address hash; defaults to the pass secret. */

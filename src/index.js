@@ -20,7 +20,7 @@ import {
   nonceOf,
   paymentRequiredHeader,
   paymentResponseHeader,
-  settleAgain,
+  settlementState,
   validBeforeOf,
   verifyAndSettle,
   xnoRaw,
@@ -65,6 +65,7 @@ export { renderNotice, renderPage, renderPassPage, renderPricingPage } from './p
 export { checkoutClient, sessionIdFromWebhook, sessionState } from './checkout.js';
 export { mintPass, readPass } from './pass.js';
 export { robotsTxt } from './robots.js';
+export { createPaidOperation, memoryOperationStore, sqlOperationStore } from './operation.js';
 export { buildVerificationBadge, verificationBadgeHandler, VERIFY_PATH } from './verify-badge.js';
 export { botHitReporter, massCounter } from './mass.js';
 export { canonicalAccount, memoryClaims, newOrderId, orderRepresentative, settleNano } from './nano.js';
@@ -78,6 +79,7 @@ export {
   nanoPayee,
   paymentRequiredHeader,
   paymentResponseHeader,
+  settlementState,
   verifyAndSettle,
   xnoRaw,
 } from './x402.js';
@@ -296,6 +298,27 @@ export function createGateway(options = {}) {
     const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(String(key)), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
     const sig = new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(`ip:${ip}`)));
     return Array.from(sig.slice(0, 16), (b) => b.toString(16).padStart(2, '0')).join('');
+  };
+
+  /** Tell onEvent something happened. Never awaited, never able to break a request. */
+  const emit = (event) => {
+    if (!o.onEvent) return;
+    try {
+      const r = o.onEvent(event);
+      if (r && typeof r.then === 'function') r.then(undefined, () => {});
+    } catch {}
+  };
+  /*
+   * One quote per caller, term and UTC day, so asking ten times is one challenge.
+   * Keyed with the pass secret: it says nothing about the address it came from.
+   */
+  const quoteIdOf = async (request) =>
+    o.onEvent || o.onSale
+      ? `q_${(await hashOf(`quote:${clientIp(request) ?? ''}:${request.headers.get('user-agent') ?? ''}:${new Date().toISOString().slice(0, 10)}`)).slice(0, 32)}`
+      : null;
+  const hashOf = async (text) => {
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(String(secret || 'unsigned')), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    return Array.from(new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(text))), (b) => b.toString(16).padStart(2, '0')).join('');
   };
 
   /** Who paid and where, as CoinPay's ledger and onSale both get it. */
@@ -608,6 +631,7 @@ export function createGateway(options = {}) {
    */
   async function sell(request, context = {}) {
     const ua = request.headers.get('user-agent') ?? '';
+    const quoteId = await quoteIdOf(request);
     // The spec's header first, then the one CoinPay's payer has always sent.
     const proofHeader = request.headers.get('payment-signature') || request.headers.get('x-payment');
     const asked = daysFrom(request);
@@ -656,12 +680,19 @@ export function createGateway(options = {}) {
       const sale = await saleContext(request, 'x402');
       // With its own node configured, a Nano proof is read there and claimed here; CoinPay is not asked.
       const direct = payment.network === 'nano' && Boolean(o.nano?.rpcUrl);
+      const about = { userAgent: ua, network: payment.network ?? null, quoteId };
+      emit({ type: 'proof', ...about });
       const result = direct
         ? await settleNano(payment, expected, { rpcUrl: o.nano.rpcUrl, claims: o.nano.claims, fetch: o.fetch, now: () => now })
         : await verifyAndSettle(payment, expected, { ...coinpay, metadata: sale });
 
+      if (result.ok || result.pending) emit({ type: 'verified', ...about });
+
       let expiresAt = null;
       let replayed = false;
+      let txHash = result.txHash ?? null;
+      let unsure = result.pending ? 'pending' : null;
+      const validBefore = validBeforeOf(payment);
       if (result.ok) {
         expiresAt = now + term;
       } else if (result.replay && direct) {
@@ -683,23 +714,44 @@ export function createGateway(options = {}) {
          * payer at signing time, typically ten minutes out; nothing else about
          * "when was this bought" survives without a table.
          */
-        const paid = await settleAgain(payment, coinpay);
-        const validBefore = validBeforeOf(payment);
-        if (paid && validBefore) {
+        const before = await settlementState(payment, coinpay);
+        txHash = before.txHash;
+        if (before.state === 'settled' && validBefore) {
           expiresAt = Math.min(now + term, validBefore + term);
           replayed = true;
+        } else if (before.state === 'pending') {
+          unsure = 'pending';
         }
       }
+      /*
+       * Nobody knows yet whether the money moved. Say so, and do NOT quote a
+       * price: a client that reads an offer pays it. Once the authorization has
+       * expired the transfer cannot happen any more, and a fresh offer is safe.
+       */
+      if (!expiresAt && (result.unavailable || (unsure && !(validBefore && validBefore + 60 < now)))) {
+        emit({ type: result.unavailable ? 'unavailable' : 'pending', ...about });
+        return json(
+          {
+            error: result.unavailable
+              ? 'The payment service did not answer, so this payment was not taken. Send the same proof again shortly.'
+              : 'This payment is still settling. Do not sign another one: send this same proof again and it is answered with the pass if the money moved.',
+            status: result.unavailable ? 'payment_not_checked' : 'settlement_pending',
+            reference: nonceOf(payment),
+            retry_after_seconds: 10,
+          },
+          503,
+          { 'retry-after': '10' },
+        );
+      }
       if (!expiresAt || expiresAt <= now) {
+        emit({ type: 'failed', ...about });
         return refuse(days, result.reason ?? 'Payment could not be settled.');
       }
 
       const ref = nonceOf(payment) ?? result.ref ?? null;
       const pass = await mintPass({ secret, ref, expiresAt, now });
       const expires = new Date(pass.expiresAt * 1000).toISOString();
-      if (o.onSale && !replayed) {
-        try {
-          await o.onSale({
+      const sold = {
             payer: result.payer ?? null,
             ref,
             token: pass.token,
@@ -714,13 +766,28 @@ export function createGateway(options = {}) {
             ipHash: sale.ip_hash,
             source: 'x402',
             network: result.network ?? payment.network ?? null,
-            txHash: result.txHash ?? null,
+            txHash,
+            asset: expected.asset ?? (direct ? 'XNO' : null),
+            atomicAmount: expected.amount,
+            decimals: payment.network === 'nano' ? 30 : 6,
+            quoteId,
+            referralCode: referralCodeOf(request),
             metadata: { ...sale, ...(result.payer ? { payer: result.payer } : {}) },
-          });
+      };
+      if (o.onSale && !replayed) {
+        try {
+          await o.onSale(sold);
         } catch {
           // Accounting must never cost a buyer the pass it paid for.
         }
       }
+      /*
+       * A replay is usually a sale already reported, but not when the first
+       * settlement answer was lost: nobody called onSale then. Hand the same sale
+       * to onEvent, whose readers dedupe on `ref`; onSale keeps its old promise of
+       * firing once.
+       */
+      if (replayed) emit({ type: 'recovered', ...about, sale: sold });
       return json(
         {
           ok: true,
@@ -737,7 +804,7 @@ export function createGateway(options = {}) {
           [o.header]: pass.token,
           [`${o.header}-expires`]: expires,
           'payment-response': paymentResponseHeader({
-            transaction: result.txHash ?? ref,
+            transaction: txHash ?? ref,
             network: result.network ?? payment.network,
             payer: result.payer,
           }),
@@ -745,6 +812,7 @@ export function createGateway(options = {}) {
       );
     }
 
+    emit({ type: 'challenge', userAgent: ua, quoteId, ref: null });
     const massCtx = context.mass ?? null;
     if (wantsHtml(request.headers.get('accept')) || new URL(request.url).searchParams.get('format') === 'html') {
       const ctx = await pageCtxFor(request, asked, usage, quota);
@@ -1421,7 +1489,10 @@ export function createGateway(options = {}) {
      * were the only reason to refuse and is not now that a quota exists.
      */
     const token = passFrom(request);
-    if (await honours(token)) return null;
+    if (await honours(token)) {
+      emit({ type: 'pass_use', userAgent: request.headers.get('user-agent') ?? '' });
+      return null;
+    }
 
     /*
      * A site's own credential beats every list. An agent seller reading its
@@ -1471,6 +1542,7 @@ export function createGateway(options = {}) {
         const identity = o.botQuota.identify ? o.botQuota.identify(request) : clientIp(request);
         const usage = await spend(o.botQuota, identity ? `bot:${identity}` : null);
         if (usage?.overLimit) return sell(request, { usage, quota: o.botQuota });
+        emit({ type: 'free_use', userAgent: request.headers.get('user-agent') ?? '' });
         return null;
       }
       return sell(request);
@@ -1677,6 +1749,12 @@ export const forgedReferrer = (request, siteUrl) => {
   return Boolean(host) && ref.host.toLowerCase() === host;
 };
 
+/** An opaque referral code a buyer chose to send along (`x-referral-code`, or `?referral=`). */
+export function referralCodeOf(request) {
+  const v = request.headers.get('x-referral-code') ?? new URL(request.url).searchParams.get('referral') ?? '';
+  return /^[A-Za-z0-9]{10,32}$/.test(v) ? v : null;
+}
+
 /** Whether a request carries an x402 payment proof, in either header a payer sends. */
 export const hasProof = (request) =>
   Boolean((request.headers.get('payment-signature') ?? '').trim() || (request.headers.get('x-payment') ?? '').trim());
@@ -1820,6 +1898,7 @@ function normalise(options) {
     page: options.page ?? renderPage,
     contact: options.contact ?? '',
     onSale: options.onSale ?? null,
+    onEvent: options.onEvent ?? null,
     property: typeof options.property === 'function' || typeof options.property === 'string' ? options.property : null,
     ipSalt: options.ipSalt ?? '',
     checkout: options.checkout === false ? null : { ...(options.checkout ?? {}) },
