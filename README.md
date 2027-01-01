@@ -115,6 +115,8 @@ export const GET = robotsRoute(gateway, { disallow: ['/login', '/api/'] });
 | `passCookie` | `crawl_pass` | cookie a pass is also read from (the checkout return page sets it) |
 
 | `denyCidrs` | `[]` | IPv4 ranges answered with a tiny `403` before anything else. For a VPS fleet that spoofs a browser: hosting ranges serve no readers. |
+| `chargeHosting` | off | `true`, an array of IPv4 ranges, or `{ extra }`: a browser user agent from a cloud or hosting network is sold a pass (0.25). |
+| `trustedCrawlers` | `[]` | `[{ userAgent, cidrs }]`: your own crawlers, matched by name AND address, read free and uncounted (0.25). |
 | `chargeSpoofedBrowsers` | `false` | charge a request that claims `Chrome/…` but sends no `Sec-Fetch-Mode`. Every Chromium since 76, headless included, sends it on every request and no script or extension can remove it, so its absence means an HTTP client with a copied string. Firefox and Safari are not judged. |
 | `challengeStaleBrowsers` | | no effect since 0.15.3: a stale browser string asking for a page reads it outright (a person with scripts off could not pass the challenge) |
 | `exempt` | | `(request) => boolean` (may be async since 0.18.3), never charged. It must VERIFY: a signature or a session lookup. Never `cookie.includes('site_session=')`: any client can send that, and it let declared crawlers read free on every site that did it |
@@ -238,6 +240,15 @@ A residential swarm that fetches one page per address passes every per-address t
 ```js
 createGateway({ ..., coldDirect: true }); // or { requests: 20, windowSeconds: 300, holdSeconds: 1800, paths: ['/b/'] }
 gateway.coldDirectState(); // { on, count, threshold, since, until, peak, known, reported }
+```
+
+**A browser from a data centre pays (0.25.0, `chargeHosting`, off by default).** On p0dcasters.com on 2027-01-01, 98% of 392,000 Chrome page loads in 19 hours came from 5,889 Tencent Cloud and Huawei Cloud addresses. Each address read a few pages an hour and solved the challenge, so no per-address or site-wide count could tell it from a person. Where it ran could: people do not browse from cloud VMs. With `chargeHosting: true`, a GET or HEAD whose user agent claims a browser (`Mozilla/`) from an address in `HOSTING_RANGES` gets the 402 offer. That list is the announced IPv4 space of Tencent, Huawei, Alibaba, ByteDance, AWS, Google Cloud, Oracle, DigitalOcean, Vultr, Linode and a few proxy hosts, about 12,400 ranges, found by binary search. Consumer VPN and relay networks (M247, Datacamp, OVH, Hetzner, Contabo, Cloudflare, Akamai, Fastly) are left out on purpose. Passes, Power Keys, `authenticate`, trusted crawlers, welcome crawlers (their address is checked first, so a real Googlebot reads), app paths and open paths are untouched. An array replaces the list, and `{ extra: [...] }` adds to it. `node scripts/hosting.mjs` refreshes it from RIPEstat. Refusals are reported as `bot:hosting`.
+
+**Your own crawler reads free (0.25.0, `trustedCrawlers`).** `[{ userAgent: 'niche-db/', cidrs: ['172.16.0.0/12'] }]`: a request whose user agent contains the string AND whose address is in the ranges is never charged, never counted toward a surge, and `gateway.isWelcome()` is true for it, so a throttle built on the gateway spares it too. The name alone buys nothing.
+
+```js
+createGateway({ ..., chargeHosting: true, trustedCrawlers: [{ userAgent: 'niche-db/', cidrs: ['172.16.0.0/12'] }] });
+gateway.hostingState(); // { ranges, refused, reported }
 ```
 
 Every refusal is counted and posted to CrawlProof once a minute (`/api/tracker/v1/bot-hits`, bucket `bot:swarm`, keyed by the site's hostname), so the swarm shows on the stats page as bot traffic instead of vanishing behind a 402 that carries no beacon.

@@ -7,7 +7,7 @@
  * anonymous caller and its logs cannot say which one is misbehaving.
  */
 
-export const VERSION = '0.24.0';
+export const VERSION = '0.25.0';
 
 const env = (name) => {
   try {

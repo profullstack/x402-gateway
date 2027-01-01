@@ -271,6 +271,10 @@ export interface GatewayOptions {
   forgedReferrer?: boolean;
   /** Sell to page loads nobody started from a page (`Sec-Fetch-Site: none`) from addresses that never followed a link here, once they pass `requests` per `windowSeconds` site-wide (default 20 in 300 s). Off by default. */
   coldDirect?: boolean | { requests?: number; windowSeconds?: number; holdSeconds?: number; knownSeconds?: number; paths?: string[] };
+  /** Sell a pass to a browser user agent from a cloud or hosting network (HOSTING_RANGES). `true`: the bundled list; an array replaces it; `{extra}` adds to it. Off by default. (0.25) */
+  chargeHosting?: boolean | string[] | { ranges?: string[]; extra?: string[] };
+  /** The site owner's own crawlers: user agent substring AND address range must both match; they read free and uncounted. (0.25) */
+  trustedCrawlers?: Array<{ userAgent: string; cidrs: string[] }>;
   massScrape?: { paths?: string[]; requests?: number; windowSeconds?: number; holdSeconds?: number; perAddress?: { requests: number; windowSeconds?: number } | false; report?: { url?: string; token?: string; site?: string; bucket?: string; everySeconds?: number } | false; onChange?: (state: MassScrapeState) => void } | false;
   /** SEO resellers: charged, and refused in robots.txt. Default SCRAPER_AGENTS. */
   scrapers?: string[];
@@ -435,6 +439,10 @@ export interface Gateway {
   verifyPass: (token: string | null) => Promise<boolean>;
   /** The cold-direct gate's counter. Null when `coldDirect` is off. */
   coldDirectState: () => (MassScrapeState & { known: number }) | null;
+  /** Browsers from data centres sold a pass since start. Null when `chargeHosting` is off. */
+  hostingState: () => { ranges: number; refused: number; reported: number | null } | null;
+  /** Whether a request is one of the site's trusted crawlers (name and address). */
+  isTrusted: (request: Request) => boolean;
   /** Whether the gateway's own rules charge this request (lists, spoofed or stale browser). */
   isPaid: (request: Request) => boolean;
   /** Whether this is a welcome search crawler whose address matches its name. */
@@ -527,6 +535,12 @@ export interface Cidr { base: number; mask: number; text: string }
 export function parseCidr(cidr: string): Cidr | null;
 export function compileCidrs(list?: string[]): Cidr[];
 export function inCidrs(ip: string, compiled: Cidr[]): boolean;
+export interface CompiledRanges { starts: Uint32Array; ends: Uint32Array }
+export function compileRanges(list?: string[]): CompiledRanges;
+export function inRanges(ip: string, compiled: CompiledRanges): boolean;
+export const HOSTING_FETCHED: string;
+export const HOSTING_NETWORKS: Record<string, string>;
+export const HOSTING_RANGES: string[];
 export function clientIp(request: Request): string;
 export function isSpoofedBrowser(request: Request): boolean;
 export function isStaleBrowser(userAgent: string, now?: number, maxMajorsBehind?: number): boolean;
