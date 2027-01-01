@@ -34,11 +34,18 @@ describe('a crawler runs out of its quota and buys a day', () => {
       assert.equal(stop.status, 402);
       assert.equal(decodeHeader(stop.headers.get('payment-required')).accepts[0].network, 'eip155:8453');
 
-      const pay = who.startsWith('standard') ? standard(s.fetch) : createClient({ wallet: randomWallet().wallet, fetch: s.fetch }).fetch;
-      const bought = await pay(`${SITE}/p/5`, { headers });
-      assert.equal(bought.status, 200);
-      assert.equal(decodeHeader(bought.headers.get('payment-response')).success, true);
-      const pass = bought.headers.get('x-crawl-pass');
+      let pass;
+      if (who.startsWith('standard')) {
+        const bought = await standard(s.fetch)(`${SITE}/p/5`, { headers });
+        assert.equal(bought.status, 200);
+        assert.equal(decodeHeader(bought.headers.get('payment-response')).success, true);
+        pass = bought.headers.get('x-crawl-pass');
+      } else {
+        // Ours files the pass and asks for the page again with it.
+        const client = createClient({ wallet: randomWallet().wallet, fetch: s.fetch });
+        assert.equal(await (await client.fetch(`${SITE}/p/5`, { headers })).text(), 'the page');
+        pass = client.passFor(SITE).token;
+      }
       assert.match(pass, /^cp_/);
       const before = s.count('pass_use');
       for (let i = 0; i < 100; i++) assert.equal(await (await s.fetch(`${SITE}/q/${i}`, { headers: { ...headers, 'x-crawl-pass': pass } })).text(), 'the page');
